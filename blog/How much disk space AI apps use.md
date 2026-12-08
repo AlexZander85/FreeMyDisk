@@ -159,7 +159,7 @@ Set the `HF_HOME` user environment variable to a folder on another drive, for ex
 
 Image and video generation tools keep their models inside their own install folder, usually in `models\checkpoints`, `models\loras`, `models\vae` and similar subfolders. A single SDXL checkpoint is around 6–7 GB, and video models are often larger.
 
-Clean them by hand: remove checkpoints and LoRAs you no longer use, ideally while the app is closed. ComfyUI also supports an `extra_model_paths.yaml` file that points it at models on another drive, so several tools can share one model folder instead of keeping copies.
+Clean them by hand: remove checkpoints and LoRAs you no longer use, ideally while the app is closed. ComfyUI also supports an `extra_model_paths.yaml` file that points it at models on another drive, so several tools can share one model folder instead of keeping copies. If you run these tools in containers, the models can also sit inside a virtual disk: see [how to reclaim space from Docker Desktop and WSL](/blog/how-to-reclaim-disk-space-from-docker-desktop-and-wsl).
 
 ## Python and PyTorch caches
 
@@ -172,11 +172,11 @@ pip cache purge
 
 `pip cache purge` is safe. Installed packages stay installed, and pip downloads them again only when a new environment needs them. If you use conda, `conda clean --all` does the same for conda's package cache.
 
-Old virtual environments (`.venv`, `venv`, `env` folders inside projects) with a full PyTorch install can be 3–6 GB each. Delete environments for projects you have finished. You can recreate them from the project's `requirements.txt`.
+Old virtual environments (`.venv`, `venv`, `env` folders inside projects) with a full PyTorch install can be 3–6 GB each. Delete environments for projects you have finished. JavaScript projects have the same problem, covered in [how to clear the npm, pnpm and Yarn cache](/blog/how-to-clear-the-npm-pnpm-and-yarn-cache-on-windows). You can recreate them from the project's `requirements.txt`.
 
 ## AI desktop apps: ChatGPT, Claude, Copilot and coding tools
 
-Desktop apps for ChatGPT, Claude, Gemini and Copilot are built on web technology and keep a browser-style cache, logs and crash reports in `%APPDATA%` and `%LOCALAPPDATA%`. These are usually hundreds of megabytes rather than gigabytes, and are safe to clear while the app is closed.
+Desktop apps for ChatGPT, Claude, Gemini and Copilot are built on web technology and keep a browser-style cache, logs and crash reports in `%APPDATA%` and `%LOCALAPPDATA%`. These are usually hundreds of megabytes rather than gigabytes, and are safe to clear while the app is closed. Our guide to [what is safe to delete in the AppData folder](/blog/what-is-safe-to-delete-in-the-appdata-folder) covers the rest of those folders. For the AI features built into Windows itself, see [how to remove Copilot and Recall](/blog/how-to-remove-copilot-recall-and-other-ai-features-from-windows-11).
 
 AI coding tools are different. Command line agents such as Claude Code and Codex keep session histories and logs in your user folder, and AI editors such as Cursor keep large caches. Session histories can be useful later, so review them before you remove them.
 

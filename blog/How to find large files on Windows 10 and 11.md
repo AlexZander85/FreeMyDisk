@@ -95,7 +95,7 @@ Get-ChildItem "$env:USERPROFILE" -Directory -Force -ErrorAction SilentlyContinue
 } | Sort-Object GB -Descending | Format-Table -AutoSize
 ```
 
-If `AppData` is near the top, the space is going to app caches, not your own files. Our [complete guide to freeing up disk space](/blog/how-to-free-up-disk-space-on-your-windows-laptop-or-pc) covers those.
+If `AppData` is near the top, the space is going to app caches, not your own files. See [what is safe to delete in AppData](/blog/what-is-safe-to-delete-in-the-appdata-folder). Our [complete guide to freeing up disk space](/blog/how-to-free-up-disk-space-on-your-windows-laptop-or-pc) covers those.
 
 ## Method 4: A treemap
 
@@ -124,7 +124,7 @@ Everything in this guide works on any drive, not just C:. Two things to keep in 
 - **Windows Search doesn't index external drives** by default, so File Explorer searches there are slower. PowerShell is often faster on a USB drive or a large data disk.
 - **Network drives and NAS shares** can take a long time to scan over Wi-Fi. Scan them from a wired connection, or run the scan on the NAS itself if it has a storage tool.
 
-For a data drive full of photos or videos, sorting by size often isn't enough. Duplicates are the more common problem there. Copying the same camera folder twice, or importing the same phone backup into two apps, can double the space without any single file looking big.
+For a data drive full of photos or videos, sorting by size often isn't enough. [Duplicates](/blog/how-to-find-and-delete-duplicate-files-on-windows-safely) are the more common problem there. Copying the same camera folder twice, or importing the same phone backup into two apps, can double the space without any single file looking big.
 
 ## The usual suspects
 
@@ -136,9 +136,9 @@ When people find a surprise on their drive, it is usually one of these:
 | Old installers (`.exe`, `.msi`) | Downloads | 50 MB–3 GB each |
 | Videos and screen recordings | Videos, Desktop, game capture folders | 1–20 GB each |
 | Virtual machine disks (`.vhdx`, `.vmdk`, `.vdi`) | Documents, Hyper-V or VirtualBox folders | 10–100 GB each |
-| WSL and Docker disks (`ext4.vhdx`, `docker_data.vhdx`) | `AppData\Local` | 5–100 GB |
+| [WSL and Docker disks](/blog/how-to-reclaim-disk-space-from-docker-desktop-and-wsl) (`ext4.vhdx`, `docker_data.vhdx`) | `AppData\Local` | 5–100 GB |
 | Phone backups | `AppData\Roaming\Apple Computer\MobileSync\Backup` | 5–100 GB |
-| AI models (`.gguf`, `.safetensors`) | `.ollama`, `.lmstudio`, `.cache\huggingface` | 2–40 GB each |
+| [AI models](/blog/how-much-disk-space-ai-apps-use) (`.gguf`, `.safetensors`) | `.ollama`, `.lmstudio`, `.cache\huggingface` | 2–40 GB each |
 | Zip backups of old projects | Documents, Desktop | Varies |
 
 ## What to do with each large file
@@ -173,7 +173,7 @@ Finding a large file is the easy part. Deciding what to do with it is where peop
 ## Prevent large files from piling up
 
 - **Clear Downloads once a month.** Sort by size and remove installers and archives you have used.
-- **Turn on Storage Sense** in **Settings › System › Storage** to empty the Recycle Bin and old Downloads on a schedule. Pick a long interval for Downloads, such as 60 days.
+- **[Turn on Storage Sense](/blog/how-to-set-up-storage-sense-on-windows-11-and-10)** in **Settings › System › Storage** to empty the Recycle Bin and old Downloads on a schedule. Pick a long interval for Downloads, such as 60 days.
 - **Keep large media on a second drive** or in the cloud with online-only files.
 - **Delete VMs and containers from their own app**, not by deleting their files.
 

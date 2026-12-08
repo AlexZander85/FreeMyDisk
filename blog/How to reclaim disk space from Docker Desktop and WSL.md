@@ -64,6 +64,8 @@ The usual suspects:
 | WSL distro installed with `wsl --install` | `%LOCALAPPDATA%\wsl\<id>\ext4.vhdx` on recent versions |
 | Podman or Rancher Desktop | Their own folders under `%LOCALAPPDATA%` |
 
+Not sure a virtual disk is the problem? Start with [how to find large files on Windows](/blog/how-to-find-large-files-on-windows-10-and-11).
+
 ## Step 2: Free space inside Docker
 
 Start by seeing where Docker's space goes:
@@ -113,7 +115,7 @@ du -sh ~/.cache         # check the size of your cache folder
 rm -rf ~/.cache/pip ~/.cache/yarn   # clear tool caches you don't need
 ```
 
-Also check your home folder for old projects, `node_modules` folders, Python virtual environments and build outputs. Developer caches inside WSL can be just as large as on Windows: npm, pip, Cargo, Go and Gradle all keep their caches in your Linux home folder.
+Also check your home folder for old projects, `node_modules` folders, Python virtual environments and build outputs. Developer caches inside WSL can be just as large as on Windows: npm, pip, Cargo, Go and Gradle all keep their caches in your Linux home folder. The commands in [how to clear the npm, pnpm and Yarn cache](/blog/how-to-clear-the-npm-pnpm-and-yarn-cache-on-windows) work there too.
 
 To find the biggest folders in your Linux home:
 
@@ -228,7 +230,7 @@ WSL has a similar setting. In `%USERPROFILE%\.wslconfig`, a `defaultVhdSize` val
 
 ## How much will you get back?
 
-It depends entirely on how you use Docker and WSL. On a developer machine that has built images for a year, pruning the build cache and unused images often frees 10–50 GB inside Docker, and compacting returns most of that to Windows. A WSL distribution used for a few projects typically compacts by a few gigabytes. Run `docker system df` before and after, and compare the `.vhdx` sizes, to see your own numbers.
+It depends entirely on how you use Docker and WSL. On a developer machine that has built images for a year, pruning the build cache and unused images often frees 10–50 GB inside Docker, and compacting returns most of that to Windows. A WSL distribution used for a few projects typically compacts by a few gigabytes. If the drive is still short of space, [local AI models](/blog/how-much-disk-space-ai-apps-use) and [Android Studio](/blog/how-to-free-up-disk-space-used-by-android-studio) are the next places to look. Run `docker system df` before and after, and compare the `.vhdx` sizes, to see your own numbers.
 
 ## Do it from one screen with FreeMyDisk
 

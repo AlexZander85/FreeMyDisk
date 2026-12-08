@@ -130,7 +130,7 @@ If you later need the older version, the only way back is a clean install from i
 
 [FreeMyDisk](https://github.com/fzihak/FreeMyDisk) is a free, open-source disk cleaner for Windows 10 and 11. It doesn't delete `Windows.old`: Windows' own tools above are the right way to remove a previous installation.
 
-Where it helps is what comes next. An upgrade is a good moment for a wider cleanup:
+Where it helps is what comes next. An upgrade is a good moment for a wider cleanup. You can also [clear the Windows Update cache](/blog/how-to-clear-the-windows-update-cache-safely), [delete old restore points](/blog/how-to-delete-old-restore-points-on-windows-11-and-10) and [shrink the WinSxS folder](/blog/what-is-the-winsxs-folder-and-how-to-shrink-it-safely) by hand. In FreeMyDisk:
 
 - The **Space Visualizer** shows `Windows.old` and every other large folder on the drive as a treemap, so you can see what is really using the space.
 - **Deep Cleanup** covers temporary files, update leftovers, crash dumps and caches from browsers, apps and developer tools, each with a risk label.

@@ -86,7 +86,7 @@ If you prefer to see the files, or a browser won't open, here is where each brow
 
 ![Browser cache folders on Windows](media/browser-cache-folders.webp)
 
-`%LOCALAPPDATA%` is `C:\Users\YourName\AppData\Local`. Paste the path into File Explorer's address bar to open it.
+`%LOCALAPPDATA%` is `C:\Users\YourName\AppData\Local`. Paste the path into File Explorer's address bar to open it. Browsers are only one part of that folder: see [what is safe to delete in AppData](/blog/what-is-safe-to-delete-in-the-appdata-folder).
 
 ### Clear the cache folders directly
 
@@ -171,7 +171,7 @@ The cache is the biggest item, but not the only one:
 - **Service worker caches.** Web apps store offline copies of themselves in `Service Worker\CacheStorage`. These can grow to hundreds of megabytes per app. They belong to **Cookies and other site data**, so clearing them signs you out of those apps.
 - **Old profiles.** A profile you no longer use still has its full cache, history and extensions. Remove it from the browser's profile menu.
 - **Downloads.** Everything you have downloaded is in your `Downloads` folder, not the cache. Sort it by size and clean it separately.
-- **Built-in AI features.** Recent versions of Chrome and Edge can download on-device AI models for features such as writing help. These are stored in the browser's `User Data` folder and can take several gigabytes. You can turn the features off in the browser's settings if you don't use them.
+- **Built-in AI features.** Recent versions of Chrome and Edge can download on-device AI models for features such as writing help. These are stored in the browser's `User Data` folder and can take several gigabytes, like the models of [other AI apps](/blog/how-much-disk-space-ai-apps-use). You can turn the features off in the browser's settings if you don't use them.
 
 ## Can you limit the cache size?
 

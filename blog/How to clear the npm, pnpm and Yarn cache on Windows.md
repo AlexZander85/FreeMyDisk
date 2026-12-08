@@ -206,7 +206,7 @@ With fnm, use `fnm list` and `fnm uninstall`. With Volta, use `volta list` and r
 
 ## Move the caches to another drive
 
-If C: is small and you have a second drive, point the caches there instead of clearing them every few weeks:
+If C: is small ([and keeps filling up](/blog/why-does-my-c-drive-keep-filling-up)) and you have a second drive, point the caches there instead of clearing them every few weeks:
 
 ```powershell
 npm config set cache "D:\dev-cache\npm" --global
@@ -247,6 +247,8 @@ For most developers, once every month or two is plenty. Clean sooner when:
 - your system drive drops below about 15% free space,
 - an install fails with a checksum or integrity error, which often points to a corrupted cache entry (`npm cache verify` fixes most of these),
 - you have just finished a big project and won't touch its dependencies again.
+
+JavaScript caches are rarely the only ones. The same check is worth doing for [Docker Desktop and WSL](/blog/how-to-reclaim-disk-space-from-docker-desktop-and-wsl), [Android Studio and Gradle](/blog/how-to-free-up-disk-space-used-by-android-studio) and [local AI models](/blog/how-much-disk-space-ai-apps-use).
 
 In CI, don't clear the cache at all. Cache it between runs instead, because a warm cache saves minutes on every build.
 

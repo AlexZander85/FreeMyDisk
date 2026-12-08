@@ -56,7 +56,7 @@ Go to **Settings → System → Storage → Temporary files**. Windows scans and
 | **Delivery Optimization Files** | Update pieces shared with other PCs | ✅ |
 | **Thumbnails** | Preview images; rebuilt when you browse | ✅ |
 | **DirectX Shader Cache** | Compiled graphics shaders; rebuilt by games | ✅ (first game launch may be slower) |
-| **Previous Windows installation(s)** | `Windows.old` after a major upgrade | ✅ — but you lose the option to roll back |
+| **Previous Windows installation(s)** | [`Windows.old`](/blog/how-to-delete-the-windows-old-folder) after a major upgrade | ✅ — but you lose the option to roll back |
 | **Downloads** | Your actual Downloads folder | ⚠️ **Don't tick this blindly** |
 
 That last row matters: the *Downloads* checkbox deletes your Downloads folder. Go through it by hand instead.
@@ -166,11 +166,13 @@ pip cache purge                   # Python
 gradle --stop                     # stop daemons before clearing %USERPROFILE%\.gradle\caches
 ```
 
+Our guides to the [npm, pnpm and Yarn caches](/blog/how-to-clear-the-npm-pnpm-and-yarn-cache-on-windows) and [Android Studio](/blog/how-to-free-up-disk-space-used-by-android-studio) go further.
+
 And don't forget the build output inside your projects: old `node_modules`, Rust `target`, `.gradle` and `build` folders in projects you haven't opened in months. Each can be hundreds of megabytes, and they come back with a single install or build command. FreeMyDisk's **Developer Projects** view finds these across your drives and shows which projects have been dormant the longest. Android developers should also read [how to free up space used by Android Studio](/blog/how-to-free-up-disk-space-used-by-android-studio), because emulators and SDK images often use more than all the caches together.
 
 ### Docker and WSL
 
-Docker Desktop's disk usage hides inside a virtual disk, so deleting images doesn't always give space back to Windows. First, see what Docker is using, then clean:
+Docker Desktop's disk usage hides inside a virtual disk, so deleting images doesn't always give space back to Windows. Our [Docker and WSL guide](/blog/how-to-reclaim-disk-space-from-docker-desktop-and-wsl) shows how to compact it. First, see what Docker is using, then clean:
 
 ```powershell
 docker system df          # what's using space
@@ -187,7 +189,7 @@ wsl --manage <DistroName> --set-sparse true
 
 ### AI models
 
-Local AI tools download models that are several gigabytes each. Hugging Face caches them under `%USERPROFILE%\.cache\huggingface`; review and remove old ones with `huggingface-cli delete-cache`. For Ollama, `ollama list` shows what you have and `ollama rm <model>` removes one.
+Local AI tools download models that are several gigabytes each. Hugging Face caches them under `%USERPROFILE%\.cache\huggingface`; review them with `hf cache ls` and remove old ones with `hf cache rm`. For Ollama, `ollama list` shows what you have and `ollama rm <model>` removes one. See [how much disk space AI apps use](/blog/how-much-disk-space-ai-apps-use) for every tool.
 
 ## 6. Large files and duplicates
 

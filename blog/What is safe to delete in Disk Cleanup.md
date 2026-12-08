@@ -108,7 +108,7 @@ After it runs, you can no longer uninstall the updates it cleaned up. That is th
 
 ### Previous Windows installation(s)
 
-**Check first.** After a feature update (for example from Windows 10 to Windows 11, or from 23H2 to 24H2), Windows keeps your old installation in `C:\Windows.old`. This is what powers **Settings › System › Recovery › Go back**. It is often 10–30 GB.
+**Check first.** After a feature update (for example from Windows 10 to Windows 11, or from 23H2 to 24H2), Windows keeps your old installation in `C:\Windows.old`. This is what powers **Settings › System › Recovery › Go back**. It is often 10–30 GB. Our guide to [deleting Windows.old](/blog/how-to-delete-the-windows-old-folder) shows how to get your files out first.
 
 Windows removes it automatically after the rollback period, which is usually 10 days. If you have used the new version for a few days and everything works, deleting it early is safe. Once it is gone, you can no longer go back to the previous version.
 
@@ -153,7 +153,7 @@ Microsoft calls Disk Cleanup a legacy tool and points people to **Settings › S
 | Where | Start menu › Disk Cleanup | Settings › System › Storage |
 | System files | After **Clean up system files** | Shown by default |
 | Downloads folder | Removed in version 2004 | **Listed, check before ticking** |
-| Schedule it | With `/sageset` and `/sagerun` | With Storage Sense |
+| Schedule it | With `/sageset` and `/sagerun` | With [Storage Sense](/blog/how-to-set-up-storage-sense-on-windows-11-and-10) |
 | Status | Legacy, still included | Recommended by Microsoft |
 
 Use whichever you prefer. The results are similar. Disk Cleanup is quicker to open and makes it harder to tick Downloads by accident. Settings is the one Microsoft keeps improving.
@@ -186,8 +186,8 @@ Disk Cleanup was designed when most junk came from Windows itself. Today, the bi
 - **Browsers**: Chrome, Edge, Firefox, Brave, Opera and Vivaldi each keep their own cache, often 1–5 GB.
 - **Chat and media apps**: Discord, Teams, Slack, Spotify, Zoom and WhatsApp keep caches, logs and offline copies.
 - **Games and launchers**: Steam, Epic Games and Battle.net keep shader caches and download leftovers.
-- **Developer tools**: npm, pnpm, pip, Cargo, Gradle, Maven, NuGet and Docker can hold tens of gigabytes.
-- **AI apps**: Ollama, LM Studio, Hugging Face and ComfyUI store models that are often 4–40 GB each.
+- **Developer tools**: npm, pnpm, pip, Cargo, Gradle, Maven, NuGet and [Docker](/blog/how-to-reclaim-disk-space-from-docker-desktop-and-wsl) can hold tens of gigabytes.
+- **AI apps**: Ollama, LM Studio, Hugging Face and ComfyUI store models that are [often 4–40 GB each](/blog/how-much-disk-space-ai-apps-use).
 
 You can clean these by hand, folder by folder. Our guides on [freeing up disk space on Windows](/blog/how-to-free-up-disk-space-on-your-windows-laptop-or-pc) and [clearing the npm, pnpm and Yarn cache](/blog/how-to-clear-the-npm-pnpm-and-yarn-cache-on-windows) show where each one lives.
 
