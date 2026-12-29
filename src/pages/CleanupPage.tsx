@@ -2,7 +2,7 @@ import React, { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { useSettingsStore } from "@/stores/settings-store";
-import { useI18nStore } from "@/i18n";
+import { useI18nStore, localizeRuleName } from "@/i18n";
 import { toast } from "@/stores/toast-store";
 import {
   Delete24Filled,
@@ -29,6 +29,9 @@ import { WinUIButton } from "@/components/winui/WinUIButton";
 import { Page, PageHeader, Card, StatCard, Badge, riskTone, FilterTabs, ActionBar } from "@/components/ui";
 import { LiveScanProgressWidget } from "@/components/shared/LiveScanProgressWidget";
 import { ProjectArtifactsView } from "@/components/cleanup/ProjectArtifactsView";
+import { SpaceReviewView } from "@/components/cleanup/SpaceReviewView";
+import { ProfileAuditView } from "@/components/cleanup/ProfileAuditView";
+import { RecommendationCenter } from "@/components/cleanup/RecommendationCenter";
 import { AiAndToolchainsView } from "@/components/cleanup/AiAndToolchainsView";
 import {
   FailedTrashDialog,
@@ -64,18 +67,42 @@ interface DisposalSummary {
   failed_trash_paths: string[];
 }
 
-export const CleanupPage: React.FC = () => {
+interface CleanupPageProps {
+  onMaintenance?: () => void;
+  initialTab?: "system" | "projects" | "aiAndToolchains";
+  initialDrive?: string;
+  autoScanProjects?: boolean;
+  navNonce?: number;
+}
+
+export const CleanupPage: React.FC<CleanupPageProps> = ({
+  onMaintenance,
+  initialTab,
+  initialDrive,
+  autoScanProjects,
+  navNonce,
+}) => {
   const { alwaysTrashOverride, confirmBeforeDelete } = useSettingsStore();
-  const { t } = useI18nStore();
+  const { t, locale } = useI18nStore();
+  const ru = locale === "ru";
   const [scanning, setScanning] = useState(false);
   const [cleaning, setCleaning] = useState(false);
+  const localCleaning = React.useRef(false);
   const [summaries, setSummaries] = useState<RuleScanSummary[]>([]);
   const [selectedRuleIds, setSelectedRuleIds] = useState<Set<string>>(new Set());
   const [expandedRules, setExpandedRules] = useState<Set<string>>(new Set());
   const [lastDisposal, setLastDisposal] = useState<DisposalSummary | null>(null);
   const [activeCategory, setActiveCategory] = useState<string>("all");
-  const [mainTab, setMainTab] = useState<"system" | "projects" | "aiAndToolchains">("system");
+  const [mainTab, setMainTab] = useState<"system" | "projects" | "aiAndToolchains" | "review" | "profiles" | "recommendations">(
+    initialTab ?? "system"
+  );
   const [showConfirmModal, setShowConfirmModal] = useState<boolean>(false);
+
+  useEffect(() => {
+    if (initialTab) {
+      setMainTab(initialTab);
+    }
+  }, [initialTab, navNonce]);
 
   // Items the Recycle Bin refused, shown together so the user decides once.
   const [failedItems, setFailedItems] = useState<FailedTrashItem[]>([]);
@@ -111,6 +138,28 @@ export const CleanupPage: React.FC = () => {
       setScanning(false);
     }
   };
+
+  useEffect(() => {
+    // A cleanup keeps running in the backend when the page unmounts. Restore its
+    // state so the clean buttons stay disabled until it finishes.
+    let cancelled = false;
+    const sync = async () => {
+      try {
+        const active = await invoke<string[]>("get_active_operations");
+        if (!cancelled && !localCleaning.current) {
+          setCleaning(active.includes("disposal"));
+        }
+      } catch {
+        /* non-Tauri test environment */
+      }
+    };
+    void sync();
+    const timer = window.setInterval(sync, 2000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, []);
 
   useEffect(() => {
     // Reuse a recent scan (for example from the Dashboard) instead of scanning again.
@@ -191,7 +240,8 @@ export const CleanupPage: React.FC = () => {
     .reduce((acc, r) => acc + r.total_items, 0);
 
   const handleExecuteCleanup = async () => {
-    if (selectedRuleIds.size === 0) return;
+    if (selectedRuleIds.size === 0 || localCleaning.current || cleaning) return;
+    localCleaning.current = true;
     setCleaning(true);
     try {
       const result = await invoke<DisposalSummary>("execute_cleanup_rules", {
@@ -232,6 +282,7 @@ export const CleanupPage: React.FC = () => {
       console.error("Cleanup execution failed:", e);
       toast.error(t.common.error, String(e));
     } finally {
+      localCleaning.current = false;
       setCleaning(false);
     }
   };
@@ -329,6 +380,14 @@ export const CleanupPage: React.FC = () => {
       : `${t.cleanup.cleanNow} (${formatBytes(totalSelectedBytes)})`;
 
 
+  const tabLabel = (full: string, short: string) => (
+    <>
+      <span className="cleanup-tab-full">{full}</span>
+      <span className="cleanup-tab-short">{short}</span>
+    </>
+  );
+  const profiles = ru ? "Профили и агенты" : "Profiles & agents";
+  const review = ru ? "Куда уходит место" : "Space review";
   useEscapeKey(showConfirmModal && !cleaning, () => setShowConfirmModal(false));
   return (
     <Page className="select-none">
@@ -372,25 +431,31 @@ export const CleanupPage: React.FC = () => {
         items={[
           {
             id: "system",
+            title: t.cleanup.tabSystemCleaners,
             label: (
               <>
                 <Delete20Regular className="w-4 h-4" />
-                {t.cleanup.tabSystemCleaners}
+                {tabLabel(t.cleanup.tabSystemCleaners, ru ? "Система" : "System")}
               </>
             ),
             count: summaries.length,
           },
+          { id: "recommendations", label: ru ? "Рекомендации" : "Recommendations" },
+          { id: "profiles", title: profiles, label: tabLabel(profiles, ru ? "Профили" : "Profiles") },
           {
             id: "projects",
+            title: t.cleanup.tabDeveloperProjects,
             label: (
               <>
                 <Code20Regular className="w-4 h-4" />
-                {t.cleanup.tabDeveloperProjects}
+                {tabLabel(ru ? "Проекты разработчика" : t.cleanup.tabDeveloperProjects.split(" (")[0], ru ? "Проекты" : "Projects")}
               </>
             ),
           },
+          { id: "review", title: review, label: tabLabel(review, ru ? "Диски" : "Drives") },
           {
             id: "aiAndToolchains",
+            title: t.cleanup.tabAiAndToolchains,
             label: (
               <>
                 <Sparkle20Regular className="w-4 h-4" />
@@ -401,15 +466,41 @@ export const CleanupPage: React.FC = () => {
         ]}
         value={mainTab}
         onChange={setMainTab}
-        className="border-b border-[var(--border-divider)] pb-3"
+        className="cleanup-tabs border-b border-[var(--border-divider)] pb-3"
       />
 
-      {mainTab === "projects" ? (
-        <ProjectArtifactsView />
+      {mainTab === "recommendations" ? (
+        <RecommendationCenter open={setMainTab} maintenance={onMaintenance} />
+      ) : mainTab === "profiles" ? (
+        <ProfileAuditView />
+      ) : mainTab === "review" ? (
+        <SpaceReviewView onRules={() => setMainTab("system")} onMaintenance={onMaintenance} />
+      ) : mainTab === "projects" ? (
+        <ProjectArtifactsView
+          initialDrive={initialDrive}
+          autoScan={autoScanProjects}
+          navNonce={navNonce}
+        />
       ) : mainTab === "aiAndToolchains" ? (
         <AiAndToolchainsView />
       ) : (
         <>
+          <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 rounded-lg border border-[var(--border-card)] bg-[var(--fill-subtle)] text-xs text-[var(--text-secondary)]">
+            <span>
+              {ru
+                ? "Эта вкладка проверяет системные и прикладные кэши Windows (в основном диск C:). Чтобы выбрать и почистить проекты, сборки и Git worktree на D:, E:, G:, перейдите во вкладку «Проекты разработчика»."
+                : "This tab scans Windows OS and app caches (primarily C:). To choose and clean developer builds and Git worktrees on D:, E:, G:, open the Developer Projects tab."}
+            </span>
+            <WinUIButton
+              variant="subtle"
+              size="sm"
+              onClick={() => setMainTab("projects")}
+              icon={<Code20Regular className="w-4 h-4" />}
+            >
+              {ru ? "Очистить D: / G: (Проекты)" : "Clean D: / G: (Projects)"}
+            </WinUIButton>
+          </div>
+
           {/* Stat row */}
           <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
             <StatCard
@@ -575,12 +666,14 @@ export const CleanupPage: React.FC = () => {
                           disabled={!hasCandidates}
                           onChange={() => toggleSelectRule(rule.rule_id)}
                           className="accent-[var(--accent)] w-4 h-4 shrink-0 cursor-pointer disabled:cursor-not-allowed"
-                          aria-label={rule.rule_name}
+                          aria-label={localizeRuleName(rule.rule_id, rule.rule_name, locale)}
                         />
 
                         <div className="min-w-0 flex-1 cursor-pointer" onClick={() => toggleExpandRule(rule.rule_id)}>
                           <div className="flex items-center gap-2 flex-wrap">
-                            <span className="text-sm font-medium text-[var(--text-primary)] truncate">{rule.rule_name}</span>
+                            <span className="text-sm font-medium text-[var(--text-primary)] truncate">
+                              {localizeRuleName(rule.rule_id, rule.rule_name, locale)}
+                            </span>
                             <Badge>{getCategoryLabel(rule.category)}</Badge>
                             <Badge tone={riskTone(rule.risk)}>{riskLabel(rule.risk)}</Badge>
                             {rule.is_locked_by_process && (
@@ -644,7 +737,10 @@ export const CleanupPage: React.FC = () => {
                                 <span className="truncate text-xs">
                                   {rule.rule_id === "windows_recycle_bin"
                                     ? fill(t.cleanup.recycleBinItems, { count: rule.total_items })
-                                    : fill(t.cleanup.ruleCacheFiles, { name: rule.rule_name, count: rule.total_items })}
+                                    : fill(t.cleanup.ruleCacheFiles, {
+                                        name: localizeRuleName(rule.rule_id, rule.rule_name, locale),
+                                        count: rule.total_items,
+                                      })}
                                 </span>
                               </div>
                               <span className="text-xs text-[var(--text-primary)] font-ibm-mono tabular-nums shrink-0">

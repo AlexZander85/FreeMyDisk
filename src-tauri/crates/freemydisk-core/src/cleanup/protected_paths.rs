@@ -124,7 +124,6 @@ static SYSTEM_CLEANABLE_PATTERNS: LazyLock<Vec<String>> = LazyLock::new(|| {
         "SoftwareDistribution/Download/*/**",
         "SoftwareDistribution/DeliveryOptimization/*/**",
         "Minidump/*/**",
-        "Installer/$PatchCache$/*/**",
         "System32/winevt/Logs/Archive-*.evtx",
         "MEMORY.DMP",
     ];
@@ -301,6 +300,22 @@ fn is_container_or_ancestor(norm: &str) -> bool {
 pub struct ProtectedPathRegistry;
 
 impl ProtectedPathRegistry {
+    pub fn is_windows_backup(name: &str) -> bool {
+        matches!(
+            name.to_ascii_lowercase().as_str(),
+            "windows.old"
+                | "$windows.~bt"
+                | "$windows.~ws"
+                | "$winreagent"
+                | "windowsimagebackup"
+                | "$sysreset"
+                | "recovery"
+        ) || name
+            .to_ascii_lowercase()
+            .strip_prefix("windows.old.")
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    }
+
     /// Dynamically registers a runtime-protected path (such as application data, database, or locks).
     pub fn register_protected_path(path: PathBuf) {
         let mut set = DYNAMIC_PROTECTED_PATHS.write();
@@ -426,6 +441,7 @@ impl ProtectedPathRegistry {
                 .chain(std::iter::once(0))
                 .collect();
             let mut buffer = vec![0u16; 1024];
+            // SAFETY: The input is terminated and the output length is the capacity in UTF-16 units.
             let len = unsafe {
                 windows_sys::Win32::Storage::FileSystem::GetLongPathNameW(
                     wide.as_ptr(),
@@ -461,6 +477,7 @@ impl ProtectedPathRegistry {
                 .encode_wide()
                 .chain(std::iter::once(0))
                 .collect();
+            // SAFETY: The path is terminated. Null security and template arguments request defaults.
             let handle = unsafe {
                 CreateFileW(
                     wide.as_ptr(),
@@ -478,6 +495,7 @@ impl ProtectedPathRegistry {
             }
 
             let mut buffer = vec![0u16; 1024];
+            // SAFETY: The handle was checked above and buffer has room for the supplied number of UTF-16 units.
             let len = unsafe {
                 GetFinalPathNameByHandleW(
                     handle,
@@ -487,6 +505,7 @@ impl ProtectedPathRegistry {
                 )
             };
 
+            // SAFETY: This is the sole release of the successful CreateFileW handle.
             unsafe {
                 CloseHandle(handle);
             }
@@ -566,6 +585,18 @@ impl ProtectedPathRegistry {
     }
 
     fn is_protected_forms(candidates: &[String], final_norm: Option<&str>) -> bool {
+        if candidates
+            .iter()
+            .map(String::as_str)
+            .chain(final_norm)
+            .any(|p| {
+                p.split_once(":\\")
+                    .and_then(|(_, rest)| rest.split('\\').next())
+                    .is_some_and(Self::is_windows_backup)
+            })
+        {
+            return true;
+        }
         if candidates
             .iter()
             .map(String::as_str)

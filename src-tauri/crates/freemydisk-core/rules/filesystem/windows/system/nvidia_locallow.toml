@@ -1,0 +1,26 @@
+[rule]
+id = "windows_nvidia_locallow"
+name = "NVIDIA DirectX shader cache (LocalLow, 7+ days)"
+category = "system"
+risk = "low"
+default_selected = false
+verified_rebuildable = true
+verified_at = "2026-12-27"
+author = "DiskSpace"
+description = "Older shader cache entries. The driver may rebuild them the next time a game starts."
+platform = "windows"
+
+[applicability]
+conditions = [
+    { type = "path_exists", path = "${user_profile}/AppData/LocalLow/NVIDIA/DXCache" }
+]
+
+[targets]
+min_age_hours = 168
+paths = [
+    { path = "${user_profile}/AppData/LocalLow/NVIDIA/DXCache/*", matcher = "glob" }
+]
+
+[disposal]
+default_action = "trash"
+protect_subpaths = []

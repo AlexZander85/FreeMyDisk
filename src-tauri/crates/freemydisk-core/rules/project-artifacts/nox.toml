@@ -1,0 +1,13 @@
+[project]
+id = "project_nox"
+name = "Nox"
+description = "Isolated Python test environments"
+
+[[detection]]
+marker_file = "noxfile.py"
+
+[[artifacts]]
+relative_path = ".nox"
+category = "dependencies"
+risk = "caution"
+verified_rebuildable = true

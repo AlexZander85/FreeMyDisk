@@ -267,7 +267,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             className={`flex items-center gap-2.5 min-w-0 h-9 pr-2 rounded-md ${focusRing}`}
           >
             <img src="/logo.png" alt="" className="w-5 h-5 shrink-0 object-contain" />
-            <span className="text-sm font-semibold text-[var(--text-primary)] truncate">FreeMyDisk</span>
+            <span className="text-sm font-semibold text-[var(--text-primary)] truncate">DiskSpace</span>
           </button>
         )}
       </div>
@@ -341,7 +341,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
         <button
           onClick={openGitHub}
-          title={`FreeMyDisk v${APP_VERSION} on GitHub`}
+          title={`DiskSpace v${APP_VERSION}`}
           className={`w-full h-8 flex items-center rounded-md text-xs text-[var(--text-muted)] hover:bg-[var(--fill-subtle)] hover:text-[var(--text-primary)] transition-colors ${
             collapsed ? "justify-center" : "gap-3 px-3"
           }`}

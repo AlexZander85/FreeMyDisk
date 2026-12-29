@@ -8,6 +8,12 @@ icon = "zig"
 marker_file = "build.zig"
 
 [[artifacts]]
+relative_path = ".zig-cache"
+category = "cache"
+risk = "caution"
+verified_rebuildable = true
+
+[[artifacts]]
 relative_path = "zig-cache"
 category = "cache"
 risk = "safe"

@@ -1,0 +1,22 @@
+[project]
+id = "project_pytest"
+name = "pytest"
+description = "pytest run cache"
+
+[[detection]]
+marker_file = "pytest.ini"
+
+[[detection]]
+marker_file = ".pytest.ini"
+
+[[detection]]
+marker_file = "pytest.toml"
+
+[[detection]]
+marker_file = ".pytest.toml"
+
+[[artifacts]]
+relative_path = ".pytest_cache"
+category = "cache"
+risk = "caution"
+verified_rebuildable = true

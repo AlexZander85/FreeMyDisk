@@ -1,0 +1,13 @@
+[project]
+id = "project_nx"
+name = "Nx"
+description = "Local Nx task outputs"
+
+[[detection]]
+marker_file = "nx.json"
+
+[[artifacts]]
+relative_path = ".nx/cache"
+category = "cache"
+risk = "caution"
+verified_rebuildable = true

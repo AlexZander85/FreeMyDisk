@@ -219,10 +219,23 @@ impl CandidateStore {
 
 impl Drop for CandidateStore {
     fn drop(&mut self) {
-        if let StoreBackend::Disk { db_path, .. } = &self.backend {
-            let _ = fs::remove_file(db_path);
-            let _ = fs::remove_file(db_path.with_extension("db-wal"));
-            let _ = fs::remove_file(db_path.with_extension("db-shm"));
+        let StoreBackend::Disk { conn, db_path, .. } =
+            std::mem::replace(&mut self.backend, StoreBackend::Memory(Vec::new()))
+        else {
+            return;
+        };
+        // SQLite releases the database and sidecar handles before Windows can unlink them.
+        drop(conn);
+        for path in [
+            db_path.with_extension("db-wal"),
+            db_path.with_extension("db-shm"),
+            db_path,
+        ] {
+            if let Err(e) = fs::remove_file(&path) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    log::warn!("Could not remove spill file {}: {e}", path.display());
+                }
+            }
         }
     }
 }

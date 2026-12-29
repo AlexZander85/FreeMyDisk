@@ -29,8 +29,11 @@ impl PlatformOptimization for MockOptimizationPlatform {
         })
     }
 
-    fn set_hibernation_state(&self, enable: bool) -> Result<(), PlatformError> {
-        *self.hibernation_enabled.lock().unwrap() = enable;
+    fn set_hibernation_state(
+        &self,
+        enable: freemydisk_platform::SettingState,
+    ) -> Result<(), PlatformError> {
+        *self.hibernation_enabled.lock().unwrap() = enable.is_enabled();
         Ok(())
     }
 
@@ -38,8 +41,11 @@ impl PlatformOptimization for MockOptimizationPlatform {
         Ok(*self.storage_sense_enabled.lock().unwrap())
     }
 
-    fn set_storage_sense_state(&self, enable: bool) -> Result<(), PlatformError> {
-        *self.storage_sense_enabled.lock().unwrap() = enable;
+    fn set_storage_sense_state(
+        &self,
+        enable: freemydisk_platform::SettingState,
+    ) -> Result<(), PlatformError> {
+        *self.storage_sense_enabled.lock().unwrap() = enable.is_enabled();
         Ok(())
     }
 
@@ -58,13 +64,23 @@ impl PlatformOptimization for MockOptimizationPlatform {
         Ok(self.explorer_settings.lock().unwrap().clone())
     }
 
-    fn set_explorer_setting(&self, setting_key: &str, enable: bool) -> Result<(), PlatformError> {
+    fn set_explorer_setting(
+        &self,
+        setting_key: &str,
+        enable: freemydisk_platform::SettingState,
+    ) -> Result<(), PlatformError> {
         let mut settings = self.explorer_settings.lock().unwrap();
         match setting_key {
-            "show_file_extensions" | "showFileExtensions" => settings.show_file_extensions = enable,
-            "show_hidden_files" | "showHiddenFiles" => settings.show_hidden_files = enable,
-            "launch_this_pc" | "launchThisPc" => settings.launch_this_pc = enable,
-            "disable_bing_search" | "disableBingSearch" => settings.disable_bing_search = enable,
+            "show_file_extensions" | "showFileExtensions" => {
+                settings.show_file_extensions = enable.is_enabled()
+            }
+            "show_hidden_files" | "showHiddenFiles" => {
+                settings.show_hidden_files = enable.is_enabled()
+            }
+            "launch_this_pc" | "launchThisPc" => settings.launch_this_pc = enable.is_enabled(),
+            "disable_bing_search" | "disableBingSearch" => {
+                settings.disable_bing_search = enable.is_enabled()
+            }
             _ => {
                 return Err(PlatformError::OperationFailed(format!(
                     "Unknown key: {}",
@@ -106,13 +122,17 @@ fn test_optimization_overview_and_toggles() {
     assert_eq!(overview.paging_total_bytes, 8 * 1024 * 1024 * 1024);
 
     // Toggle hibernation off
-    assert!(service.set_hibernation(false).is_ok());
+    assert!(service
+        .set_hibernation(freemydisk_platform::SettingState::DISABLED)
+        .is_ok());
     let updated = service.get_overview().unwrap();
     assert!(!updated.hibernation_enabled);
     assert_eq!(updated.hibernation_size_bytes, None);
 
     // Toggle storage sense on
-    assert!(service.set_storage_sense(true).is_ok());
+    assert!(service
+        .set_storage_sense(freemydisk_platform::SettingState::ENABLED)
+        .is_ok());
     let updated_sense = service.get_overview().unwrap();
     assert!(updated_sense.storage_sense_enabled);
 
@@ -123,7 +143,10 @@ fn test_optimization_overview_and_toggles() {
     // Explorer settings test
     assert!(!overview.explorer_settings.show_file_extensions);
     assert!(service
-        .set_explorer_setting("show_file_extensions", true)
+        .set_explorer_setting(
+            "show_file_extensions",
+            freemydisk_platform::SettingState::ENABLED
+        )
         .is_ok());
     let updated_explorer = service.get_overview().unwrap();
     assert!(updated_explorer.explorer_settings.show_file_extensions);

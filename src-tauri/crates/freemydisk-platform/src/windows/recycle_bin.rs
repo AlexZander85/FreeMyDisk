@@ -48,6 +48,7 @@ pub fn current_user_sid() -> Option<String> {
     use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
+    // SAFETY: The aligned token buffer stays alive through SID conversion, and only the returned string is LocalFree-owned.
     unsafe {
         let mut token: HANDLE = std::ptr::null_mut();
         if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
@@ -55,7 +56,11 @@ pub fn current_user_sid() -> Option<String> {
         }
         let mut len = 0u32;
         GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut len);
-        let mut buf = vec![0u8; len as usize];
+        if (len as usize) < std::mem::size_of::<TOKEN_USER>() {
+            CloseHandle(token);
+            return None;
+        }
+        let mut buf = vec![0usize; (len as usize).div_ceil(std::mem::size_of::<usize>())];
         let ok = GetTokenInformation(token, TokenUser, buf.as_mut_ptr().cast(), len, &mut len);
         CloseHandle(token);
         if ok == 0 {
@@ -82,6 +87,7 @@ pub fn user_bin_folders() -> Vec<PathBuf> {
     let Some(sid) = current_user_sid() else {
         return Vec::new();
     };
+    // SAFETY: The drive mask query takes no pointers or handles.
     let mask = unsafe { GetLogicalDrives() };
     (0..26u8)
         .filter(|i| mask & (1 << i) != 0)
@@ -158,9 +164,12 @@ fn remove_file_forced(path: &Path) -> std::io::Result<()> {
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
             if let Ok(meta) = std::fs::metadata(path) {
                 let mut perms = meta.permissions();
-                #[allow(clippy::permissions_set_readonly_false)]
+                #[allow(
+                    clippy::permissions_set_readonly_false,
+                    reason = "Windows uses this to clear FILE_ATTRIBUTE_READONLY"
+                )]
                 perms.set_readonly(false);
-                let _ = std::fs::set_permissions(path, perms);
+                std::fs::set_permissions(path, perms)?;
             }
             std::fs::remove_file(path)
         }
@@ -232,7 +241,11 @@ where
     });
 
     for link in &inv.links {
-        let _ = std::fs::remove_file(link).or_else(|_| std::fs::remove_dir(link));
+        if let Err(e) = std::fs::remove_file(link).or_else(|_| std::fs::remove_dir(link)) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                failed.fetch_add(1, Ordering::Relaxed);
+            }
+        }
     }
     // Deepest folders first, so each one is empty when it is removed.
     inv.dirs.sort_unstable_by_key(|d| std::cmp::Reverse(d.1));
@@ -242,6 +255,7 @@ where
 
     // Removes anything left (files we could not delete, other bin entries) and
     // lets the shell refresh the Recycle Bin icon and its index.
+    // SAFETY: Null owner and root select the current user’s bins on all drives without UI.
     unsafe {
         use windows_sys::Win32::UI::Shell::{
             SHEmptyRecycleBinW, SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI, SHERB_NOSOUND,

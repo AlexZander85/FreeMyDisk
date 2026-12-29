@@ -68,6 +68,7 @@ fn shell_execute_with_handle(
     let file_w = to_wide(file);
     let args_w = args.map(to_wide);
 
+    // SAFETY: SHELLEXECUTEINFOW permits zeroed optional handles and pointers. cbSize is set below.
     let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
     info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
     info.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
@@ -81,15 +82,18 @@ fn shell_execute_with_handle(
     // Without an owner window, Windows may open the UAC prompt and the
     // uninstaller behind FreeMyDisk, often only as a flashing taskbar button.
     info.hwnd = own_foreground_window();
+    // SAFETY: ASFW_ANY is the documented process selector and no pointers are passed.
     unsafe {
         windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(
             windows_sys::Win32::UI::WindowsAndMessaging::ASFW_ANY,
         )
     };
 
+    // SAFETY: All UTF-16 argument buffers and the initialized info record live through the synchronous call.
     if unsafe { ShellExecuteExW(&mut info) } != 0 {
         Ok(info.hProcess)
     } else {
+        // SAFETY: Read the calling thread’s last error immediately after ShellExecuteExW fails.
         Err(unsafe { GetLastError() })
     }
 }
@@ -102,12 +106,15 @@ fn own_foreground_window() -> windows_sys::Win32::Foundation::HWND {
         GetForegroundWindow, GetWindowThreadProcessId,
     };
 
+    // SAFETY: The returned window handle is borrowed and checked for null.
     let hwnd = unsafe { GetForegroundWindow() };
     if hwnd.is_null() {
         return std::ptr::null_mut();
     }
     let mut pid = 0u32;
+    // SAFETY: pid is writable and the borrowed window is passed back only to Win32.
     unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+    // SAFETY: GetCurrentProcessId requires no arguments or handle ownership.
     if pid == unsafe { GetCurrentProcessId() } {
         hwnd
     } else {
@@ -126,6 +133,7 @@ fn start_detached(file: &str, args: Option<&str>) -> Result<(), PlatformError> {
             .map_err(|code| launch_error(file, code))?,
     };
     if !process.is_null() {
+        // SAFETY: SEE_MASK_NOCLOSEPROCESS transferred this non-null handle to the caller.
         unsafe { CloseHandle(process) };
     }
     Ok(())
@@ -159,6 +167,7 @@ fn wait_for_process(
     }
     let deadline = std::time::Instant::now() + timeout;
     let exited = loop {
+        // SAFETY: The process handle stays open for the entire wait loop.
         if unsafe { WaitForSingleObject(process, 500) } == WAIT_OBJECT_0 {
             break true;
         }
@@ -168,6 +177,7 @@ fn wait_for_process(
     };
     let outcome = if exited {
         let mut code = 0u32;
+        // SAFETY: The signalled process is still open and code is a writable DWORD.
         if unsafe { GetExitCodeProcess(process, &mut code) } != 0 {
             UninstallerOutcome::Exited(code)
         } else {
@@ -176,6 +186,7 @@ fn wait_for_process(
     } else {
         UninstallerOutcome::Unobserved
     };
+    // SAFETY: The owned process handle is released after the final query.
     unsafe { CloseHandle(process) };
     outcome
 }
@@ -188,15 +199,18 @@ fn process_image_path(pid: u32) -> Option<String> {
         PROCESS_QUERY_LIMITED_INFORMATION,
     };
 
+    // SAFETY: OpenProcess takes scalar arguments and the returned handle is checked before use.
     let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if handle.is_null() {
         return None;
     }
     let mut buffer = vec![0u16; 1024];
     let mut len = buffer.len() as u32;
+    // SAFETY: The handle is live and len is the writable buffer capacity in UTF-16 units.
     let ok = unsafe {
         QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, buffer.as_mut_ptr(), &mut len)
     };
+    // SAFETY: No more operations use this successfully opened process handle.
     unsafe { CloseHandle(handle) };
     (ok != 0).then(|| String::from_utf16_lossy(&buffer[..len as usize]))
 }
@@ -217,12 +231,14 @@ impl WindowsApplicationsHandler {
     pub fn expand_env_vars(raw: &str) -> String {
         use windows_sys::Win32::System::Environment::ExpandEnvironmentStringsW;
         let wide: Vec<u16> = raw.encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: A null destination with zero capacity queries the required length of a terminated string.
         let needed = unsafe { ExpandEnvironmentStringsW(wide.as_ptr(), std::ptr::null_mut(), 0) };
         if needed > 0 {
             let mut buf = vec![0u16; needed as usize];
             let written =
+                // SAFETY: The input remains terminated and buf holds needed UTF-16 units.
                 unsafe { ExpandEnvironmentStringsW(wide.as_ptr(), buf.as_mut_ptr(), needed) };
-            if written > 0 {
+            if written > 0 && written <= needed {
                 if let Some(pos) = buf.iter().position(|&c| c == 0) {
                     buf.truncate(pos);
                 }
@@ -648,15 +664,18 @@ impl PlatformApplications for WindowsApplicationsHandler {
             TH32CS_SNAPPROCESS,
         };
 
+        // SAFETY: The snapshot accepts scalar flags and its invalid sentinel is checked below.
         let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
         if snapshot == INVALID_HANDLE_VALUE {
             return Err(PlatformError::Io(std::io::Error::last_os_error()));
         }
 
         let mut procs = Vec::new();
+        // SAFETY: PROCESSENTRY32W is a zero-valid integer and array record with dwSize set below.
         let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
         entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
 
+        // SAFETY: The snapshot is live and entry is writable with its required dwSize.
         if unsafe { Process32FirstW(snapshot, &mut entry) } != 0 {
             loop {
                 let name_len = entry
@@ -672,12 +691,14 @@ impl PlatformApplications for WindowsApplicationsHandler {
                     exe_path: process_image_path(entry.th32ProcessID),
                 });
 
+                // SAFETY: The same snapshot and output record remain valid throughout enumeration.
                 if unsafe { Process32NextW(snapshot, &mut entry) } == 0 {
                     break;
                 }
             }
         }
 
+        // SAFETY: All enumeration calls have completed and the snapshot is owned here.
         unsafe { CloseHandle(snapshot) };
         Ok(procs)
     }
@@ -688,6 +709,7 @@ impl PlatformApplications for WindowsApplicationsHandler {
             OpenProcess, TerminateProcess, PROCESS_TERMINATE,
         };
 
+        // SAFETY: The scalar PID is passed by value and the result is checked before use.
         let handle = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
         if handle.is_null() {
             return Err(PlatformError::PermissionDenied(format!(
@@ -696,7 +718,9 @@ impl PlatformApplications for WindowsApplicationsHandler {
             )));
         }
 
+        // SAFETY: OpenProcess returned a non-null handle with PROCESS_TERMINATE access.
         let success = unsafe { TerminateProcess(handle, 1) };
+        // SAFETY: The process handle is owned here and is not used after this call.
         unsafe { CloseHandle(handle) };
 
         if success == 0 {

@@ -25,8 +25,6 @@ impl UsnVolumeIndex {
     /// returns `None` so the caller can gracefully fall back to parallel Win32 directory traversal.
     #[cfg(target_os = "windows")]
     pub fn try_enumerate_volume(drive_letter: char) -> Option<Self> {
-        use std::ffi::OsString;
-        use std::os::windows::ffi::OsStringExt;
         use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
         use windows_sys::Win32::Storage::FileSystem::{
             CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM,
@@ -38,6 +36,7 @@ impl UsnVolumeIndex {
         let path_str = format!(r"\\.\{}:", drive_letter.to_ascii_uppercase());
         let wide_path: Vec<u16> = path_str.encode_utf16().chain(Some(0)).collect();
 
+        // SAFETY: The volume name is NUL-terminated and no security or template pointer is supplied.
         let handle = unsafe {
             CreateFileW(
                 wide_path.as_ptr(),
@@ -67,6 +66,7 @@ impl UsnVolumeIndex {
 
         loop {
             let mut bytes_returned = 0u32;
+            // SAFETY: The synchronous request borrows med and a BUF_SIZE byte output buffer until it returns.
             let success = unsafe {
                 DeviceIoControl(
                     handle,
@@ -80,7 +80,7 @@ impl UsnVolumeIndex {
                 )
             };
 
-            if success == 0 || bytes_returned < 8 {
+            if success == 0 || bytes_returned < 8 || bytes_returned as usize > out_buf.len() {
                 break;
             }
 
@@ -93,7 +93,7 @@ impl UsnVolumeIndex {
                 let record_len =
                     u32::from_le_bytes(out_buf[offset..offset + 4].try_into().unwrap_or([0; 4]))
                         as usize;
-                if record_len == 0 || offset + record_len > bytes_returned as usize {
+                if record_len < 60 || record_len > bytes_returned as usize - offset {
                     break;
                 }
 
@@ -123,14 +123,8 @@ impl UsnVolumeIndex {
                         .unwrap_or([0; 2]),
                 ) as usize;
 
-                if offset + name_offset + name_len <= bytes_returned as usize && name_len >= 2 {
-                    let u16_slice = unsafe {
-                        std::slice::from_raw_parts(
-                            out_buf.as_ptr().add(offset + name_offset) as *const u16,
-                            name_len / 2,
-                        )
-                    };
-                    let name = OsString::from_wide(u16_slice).to_string_lossy().to_string();
+                let record = &out_buf[offset..offset + record_len];
+                if let Some(name) = usn_v2_name(record, name_offset, name_len) {
                     let is_dir = (file_attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
                     let is_hidden_or_system =
                         (file_attr & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) != 0;
@@ -156,6 +150,7 @@ impl UsnVolumeIndex {
             med.StartFileReferenceNumber = next_frn;
         }
 
+        // SAFETY: The successful CreateFileW handle is owned by this loop and is no longer in use.
         unsafe { CloseHandle(handle) };
 
         if nodes.is_empty() {
@@ -214,5 +209,39 @@ impl UsnVolumeIndex {
             .filter(|(_, node)| node.name.eq_ignore_ascii_case(target_name))
             .map(|(&frn, node)| (frn, node))
             .collect()
+    }
+}
+
+fn usn_v2_name(record: &[u8], offset: usize, len: usize) -> Option<String> {
+    if record.get(4..6)? != [2, 0] || offset < 60 || len < 2 || len % 2 != 0 {
+        return None;
+    }
+    let bytes = record.get(offset..offset.checked_add(len)?)?;
+    Some(
+        char::decode_utf16(
+            bytes
+                .chunks_exact(2)
+                .map(|b| u16::from_le_bytes([b[0], b[1]])),
+        )
+        .map(|ch| ch.unwrap_or(char::REPLACEMENT_CHARACTER))
+        .collect(),
+    )
+}
+
+#[cfg(test)]
+mod usn_name_tests {
+    use super::*;
+    #[test]
+    fn name_must_fit_in_its_own_record() {
+        let mut data = [0u8; 66];
+        let r = &mut data[1..];
+        r[4] = 2;
+        r[60..62].copy_from_slice(&('Я' as u16).to_le_bytes());
+        assert_eq!(usn_v2_name(r, 60, 2).as_deref(), Some("Я"));
+        for (offset, len) in [(58, 2), (60, 1), (60, 6), (usize::MAX, 2)] {
+            assert!(usn_v2_name(r, offset, len).is_none());
+        }
+        r[4] = 3;
+        assert!(usn_v2_name(r, 60, 2).is_none());
     }
 }

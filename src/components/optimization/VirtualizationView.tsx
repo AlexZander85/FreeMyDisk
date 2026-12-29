@@ -81,10 +81,13 @@ export const VirtualizationView: React.FC<{
   /** Bumped by the parent page's Refresh button to reload the overview. */
   refreshToken?: number;
 }> = ({ refreshToken = 0 }) => {
-  const { t } = useI18nStore();
+  const { t, locale } = useI18nStore();
+  const ru = locale === "ru";
   const [overview, setOverview] = useState<VirtualizationOverview | null>(null);
   const [loading, setLoading] = useState(false);
   const [compactingDistro, setCompactingDistro] = useState<string | null>(null);
+  const [movingDistro, setMovingDistro] = useState<string | null>(null);
+  const [moveModal, setMoveModal] = useState<{ distro: WslDistribution; destDir: string } | null>(null);
   // Compaction runs `wsl --shutdown`, so it waits for the user to confirm what stops.
   const [confirmCompact, setConfirmCompact] = useState<{
     distro: WslDistribution;
@@ -158,6 +161,29 @@ export const VirtualizationView: React.FC<{
       toast.error(t.virtualization.compactError, String(err));
     } finally {
       setCompactingDistro(null);
+    }
+  };
+
+  const handleMoveWsl = async () => {
+    if (!moveModal) return;
+    const { distro, destDir } = moveModal;
+    setMoveModal(null);
+    setMovingDistro(distro.name);
+    try {
+      const res = await invoke<{ new_path: string; message: string }>("move_wsl_distribution", {
+        distroName: distro.name,
+        destDir,
+        confirmShutdown: true,
+      });
+      toast.success(
+        ru ? "WSL2 перенесён" : "WSL2 moved",
+        `${distro.name} → ${res.new_path}`
+      );
+      await loadOverview();
+    } catch (err) {
+      toast.error(ru ? "Ошибка переноса WSL2" : "WSL2 move failed", String(err));
+    } finally {
+      setMovingDistro(null);
     }
   };
 
@@ -350,8 +376,26 @@ export const VirtualizationView: React.FC<{
                     </div>
                     <WinUIButton
                       variant="standard"
+                      onClick={() =>
+                        setMoveModal({
+                          distro,
+                          destDir: `G:\\WSL\\${distro.name}`,
+                        })
+                      }
+                      disabled={Boolean(compactingDistro) || Boolean(movingDistro)}
+                    >
+                      {movingDistro === distro.name
+                        ? ru
+                          ? "Перенос..."
+                          : "Moving..."
+                        : ru
+                        ? "Перенести на другой диск"
+                        : "Move Drive"}
+                    </WinUIButton>
+                    <WinUIButton
+                      variant="standard"
                       onClick={() => requestCompactWsl(distro)}
-                      disabled={isCompacting || Boolean(compactingDistro)}
+                      disabled={isCompacting || Boolean(compactingDistro) || Boolean(movingDistro)}
                       icon={
                         isCompacting ? (
                           <ArrowClockwise20Regular className="w-4 h-4 animate-spin" />
@@ -596,6 +640,43 @@ export const VirtualizationView: React.FC<{
               </WinUIButton>
               <WinUIButton variant="primary" onClick={() => handleCompactWsl(confirmCompact.distro)}>
                 {t.virtualization.compactConfirmAction}
+              </WinUIButton>
+            </div>
+          </Card>
+        </div>
+      )}
+      {moveModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4 animate-fadeIn">
+          <Card className="max-w-lg w-full p-5 space-y-4 shadow-2xl">
+            <div className="space-y-1">
+              <h3 className="text-base font-semibold text-[var(--text-primary)]">
+                {ru
+                  ? `Перенос WSL2 (${moveModal.distro.name}) на другой диск`
+                  : `Move WSL2 (${moveModal.distro.name}) to another drive`}
+              </h3>
+              <p className="text-xs text-[var(--text-secondary)]">
+                {ru
+                  ? "Выполнит wsl --shutdown и штатный wsl --manage --move. Укажите папку назначения на диске D: или G:."
+                  : "Runs wsl --shutdown followed by official wsl --manage --move. Specify the destination folder on D: or G:."}
+              </p>
+            </div>
+            <input
+              type="text"
+              value={moveModal.destDir}
+              onChange={(e) => setMoveModal({ ...moveModal, destDir: e.target.value })}
+              className="w-full px-3 py-2 rounded-md border border-[var(--border-card)] bg-[var(--bg-input)] text-sm font-code text-[var(--text-primary)]"
+              placeholder="G:\WSL\Ubuntu"
+            />
+            <div className="flex justify-end gap-2 pt-1">
+              <WinUIButton variant="standard" onClick={() => setMoveModal(null)}>
+                {t.common.cancel}
+              </WinUIButton>
+              <WinUIButton
+                variant="primary"
+                disabled={!moveModal.destDir.trim()}
+                onClick={handleMoveWsl}
+              >
+                {ru ? "Остановить WSL и перенести" : "Shutdown WSL & Move"}
               </WinUIButton>
             </div>
           </Card>

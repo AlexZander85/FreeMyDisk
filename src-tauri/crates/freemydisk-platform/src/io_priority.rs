@@ -17,6 +17,7 @@ impl BackgroundExecutionGuard {
         #[cfg(target_os = "windows")]
         {
             let success =
+                // SAFETY: The current thread pseudo-handle is valid for entering background mode.
                 unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) != 0 };
             Self { active: success }
         }
@@ -35,6 +36,7 @@ impl Drop for BackgroundExecutionGuard {
     fn drop(&mut self) {
         #[cfg(target_os = "windows")]
         if self.active {
+            // SAFETY: The pseudo-handle refers to the calling thread and is not owned by the guard.
             unsafe {
                 SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END);
             }

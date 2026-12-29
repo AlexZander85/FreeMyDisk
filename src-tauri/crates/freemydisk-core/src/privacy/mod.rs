@@ -52,6 +52,32 @@ pub struct PrivacyService {
     platform: Box<dyn PlatformPrivacy>,
 }
 
+impl PrivacyItem {
+    fn browser(
+        prof: &RawBrowserProfile,
+        category: PrivacyCategoryKind,
+        suffix: &str,
+        title: String,
+        description: &str,
+        metrics: (u64, u64),
+        paths: Vec<String>,
+    ) -> Self {
+        Self {
+            id: format!("{}:{}:{suffix}", prof.browser_id, prof.profile_name),
+            browser_id: prof.browser_id.clone(),
+            browser_name: prof.browser_name.clone(),
+            profile_name: prof.profile_name.clone(),
+            category,
+            title,
+            description: description.into(),
+            size_bytes: metrics.0,
+            item_count: metrics.1,
+            is_locked: category != PrivacyCategoryKind::Cache && prof.is_running,
+            paths,
+        }
+    }
+}
+
 impl PrivacyService {
     pub fn new() -> Self {
         Self {
@@ -108,10 +134,6 @@ impl PrivacyService {
                 is_complete: false,
             });
 
-            if prof.is_running {
-                running_browsers.insert(prof.browser_name.clone());
-            }
-
             if prof.browser_id == "firefox"
                 || prof.browser_id == "librewolf"
                 || prof.browser_id == "floorp"
@@ -120,6 +142,9 @@ impl PrivacyService {
                 self.inspect_firefox_profile(&prof, &mut items);
             } else {
                 self.inspect_chromium_profile(&prof, &mut items);
+            }
+            if prof.is_running {
+                running_browsers.insert(prof.browser_name);
             }
         }
 
@@ -319,9 +344,9 @@ impl PrivacyService {
             p.join(r"Service Worker\ScriptCache"),
             p.join("blob_storage"),
         ];
-        for c in &possible_caches {
+        for c in possible_caches {
             if c.exists() {
-                cache_paths.push(c.clone());
+                cache_paths.push(c);
             }
         }
 
@@ -345,31 +370,25 @@ impl PrivacyService {
         if !cache_paths.is_empty() {
             let (size, count) = sum_path_metrics(&cache_paths);
             if size > 0 {
-                items.push(PrivacyItem {
-                    id: format!("{}:{}:cache", prof.browser_id, prof.profile_name),
-                    browser_id: prof.browser_id.clone(),
-                    browser_name: prof.browser_name.clone(),
-                    profile_name: prof.profile_name.clone(),
-                    category: PrivacyCategoryKind::Cache,
-                    title: format!("{} Cache ({})", prof.browser_name, prof.profile_name),
-                    description:
-                        "Cached web resources, images, v8 compiled scripts, and GPU shaders."
-                            .to_string(),
-                    size_bytes: size,
-                    item_count: count,
-                    is_locked: false,
-                    paths: cache_paths
+                items.push(PrivacyItem::browser(
+                    prof,
+                    PrivacyCategoryKind::Cache,
+                    "cache",
+                    format!("{} Cache ({})", prof.browser_name, prof.profile_name),
+                    "Cached web resources, images, v8 compiled scripts, and GPU shaders.",
+                    (size, count),
+                    cache_paths
                         .iter()
                         .map(|p| p.to_string_lossy().to_string())
                         .collect(),
-                });
+                ));
             }
         }
 
         // 2. Browsing History & Companion WAL Files
         let hist = p.join("History");
         if hist.exists() {
-            let mut hist_paths = vec![hist.clone()];
+            let mut hist_paths = vec![hist];
             for ext in &[
                 "History-wal",
                 "History-shm",
@@ -386,27 +405,21 @@ impl PrivacyService {
                 }
             }
             let (size, count) = sum_path_metrics(&hist_paths);
-            items.push(PrivacyItem {
-                id: format!("{}:{}:history", prof.browser_id, prof.profile_name),
-                browser_id: prof.browser_id.clone(),
-                browser_name: prof.browser_name.clone(),
-                profile_name: prof.profile_name.clone(),
-                category: PrivacyCategoryKind::History,
-                title: format!(
+            items.push(PrivacyItem::browser(
+                prof,
+                PrivacyCategoryKind::History,
+                "history",
+                format!(
                     "{} Browsing History ({})",
                     prof.browser_name, prof.profile_name
                 ),
-                description:
-                    "Visited URL records, page titles, search keywords, and visit timestamps."
-                        .to_string(),
-                size_bytes: size,
-                item_count: count.max(1),
-                is_locked: prof.is_running,
-                paths: hist_paths
+                "Visited URL records, page titles, search keywords, and visit timestamps.",
+                (size, count.max(1)),
+                hist_paths
                     .iter()
                     .map(|p| p.to_string_lossy().to_string())
                     .collect(),
-            });
+            ));
         }
 
         // 3. Cookies & Storage with Companion WAL Files
@@ -426,25 +439,21 @@ impl PrivacyService {
                 }
             }
             let (size, count) = sum_path_metrics(&cookie_paths);
-            items.push(PrivacyItem {
-                id: format!("{}:{}:cookies", prof.browser_id, prof.profile_name),
-                browser_id: prof.browser_id.clone(),
-                browser_name: prof.browser_name.clone(),
-                profile_name: prof.profile_name.clone(),
-                category: PrivacyCategoryKind::Cookies,
-                title: format!(
+            items.push(PrivacyItem::browser(
+                prof,
+                PrivacyCategoryKind::Cookies,
+                "cookies",
+                format!(
                     "{} Cookies & Sessions ({})",
                     prof.browser_name, prof.profile_name
                 ),
-                description: "Website cookies, session tokens, and local web storage.".to_string(),
-                size_bytes: size,
-                item_count: count.max(1),
-                is_locked: prof.is_running,
-                paths: cookie_paths
+                "Website cookies, session tokens, and local web storage.",
+                (size, count.max(1)),
+                cookie_paths
                     .iter()
                     .map(|p| p.to_string_lossy().to_string())
                     .collect(),
-            });
+            ));
         }
 
         // 4. Session State & Tabs
@@ -452,23 +461,18 @@ impl PrivacyService {
         if sessions_dir.exists() {
             let (size, count) = calculate_path_metrics(&sessions_dir);
             if size > 0 {
-                items.push(PrivacyItem {
-                    id: format!("{}:{}:sessions", prof.browser_id, prof.profile_name),
-                    browser_id: prof.browser_id.clone(),
-                    browser_name: prof.browser_name.clone(),
-                    profile_name: prof.profile_name.clone(),
-                    category: PrivacyCategoryKind::Sessions,
-                    title: format!(
+                items.push(PrivacyItem::browser(
+                    prof,
+                    PrivacyCategoryKind::Sessions,
+                    "sessions",
+                    format!(
                         "{} Tab & Session Restores ({})",
                         prof.browser_name, prof.profile_name
                     ),
-                    description: "Saved window and tab state data for session recovery."
-                        .to_string(),
-                    size_bytes: size,
-                    item_count: count,
-                    is_locked: prof.is_running,
-                    paths: vec![sessions_dir.to_string_lossy().to_string()],
-                });
+                    "Saved window and tab state data for session recovery.",
+                    (size, count),
+                    vec![sessions_dir.to_string_lossy().to_string()],
+                ));
             }
         }
     }
@@ -491,20 +495,15 @@ impl PrivacyService {
             if ff_cache.exists() {
                 let (size, count) = calculate_path_metrics(&ff_cache);
                 if size > 0 {
-                    items.push(PrivacyItem {
-                        id: format!("{}:{}:cache", prof.browser_id, prof.profile_name),
-                        browser_id: prof.browser_id.clone(),
-                        browser_name: prof.browser_name.clone(),
-                        profile_name: prof.profile_name.clone(),
-                        category: PrivacyCategoryKind::Cache,
-                        title: format!("{} Web Cache ({})", prof.browser_name, prof.profile_name),
-                        description: "Temporary offline images, scripts, and stylesheet cache."
-                            .to_string(),
-                        size_bytes: size,
-                        item_count: count,
-                        is_locked: false,
-                        paths: vec![ff_cache.to_string_lossy().to_string()],
-                    });
+                    items.push(PrivacyItem::browser(
+                        prof,
+                        PrivacyCategoryKind::Cache,
+                        "cache",
+                        format!("{} Web Cache ({})", prof.browser_name, prof.profile_name),
+                        "Temporary offline images, scripts, and stylesheet cache.",
+                        (size, count),
+                        vec![ff_cache.to_string_lossy().to_string()],
+                    ));
                 }
             }
         }
@@ -513,39 +512,33 @@ impl PrivacyService {
         let places = p.join("places.sqlite");
         if places.exists() {
             let (size, _) = calculate_path_metrics(&places);
-            items.push(PrivacyItem {
-                id: format!("{}:{}:history", prof.browser_id, prof.profile_name),
-                browser_id: prof.browser_id.clone(),
-                browser_name: prof.browser_name.clone(),
-                profile_name: prof.profile_name.clone(),
-                category: PrivacyCategoryKind::History,
-                title: format!("{} Browsing History & Visits ({})", prof.browser_name, prof.profile_name),
-                description: "Browsing visits, URL history, and download logs (bookmarks are safely preserved).".to_string(),
-                size_bytes: size,
-                item_count: 1,
-                is_locked: prof.is_running,
-                paths: vec![places.to_string_lossy().to_string()],
-            });
+            items.push(PrivacyItem::browser(
+                prof,
+                PrivacyCategoryKind::History,
+                "history",
+                format!(
+                    "{} Browsing History & Visits ({})",
+                    prof.browser_name, prof.profile_name
+                ),
+                "Browsing visits, URL history, and download logs (bookmarks are safely preserved).",
+                (size, 1),
+                vec![places.to_string_lossy().to_string()],
+            ));
         }
 
         // Firefox & Gecko Cookies
         let ff_cookies = p.join("cookies.sqlite");
         if ff_cookies.exists() {
             let (size, _) = calculate_path_metrics(&ff_cookies);
-            items.push(PrivacyItem {
-                id: format!("{}:{}:cookies", prof.browser_id, prof.profile_name),
-                browser_id: prof.browser_id.clone(),
-                browser_name: prof.browser_name.clone(),
-                profile_name: prof.profile_name.clone(),
-                category: PrivacyCategoryKind::Cookies,
-                title: format!("{} Cookies ({})", prof.browser_name, prof.profile_name),
-                description: "Website cookies and site authentication state in cookies.sqlite."
-                    .to_string(),
-                size_bytes: size,
-                item_count: 1,
-                is_locked: prof.is_running,
-                paths: vec![ff_cookies.to_string_lossy().to_string()],
-            });
+            items.push(PrivacyItem::browser(
+                prof,
+                PrivacyCategoryKind::Cookies,
+                "cookies",
+                format!("{} Cookies ({})", prof.browser_name, prof.profile_name),
+                "Website cookies and site authentication state in cookies.sqlite.",
+                (size, 1),
+                vec![ff_cookies.to_string_lossy().to_string()],
+            ));
         }
     }
 

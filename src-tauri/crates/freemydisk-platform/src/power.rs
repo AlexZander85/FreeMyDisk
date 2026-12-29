@@ -26,7 +26,9 @@ impl Default for PowerState {
 pub fn get_system_power_state() -> PowerState {
     use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 
+    // SAFETY: SYSTEM_POWER_STATUS consists of integer fields and is writable through the query.
     let mut status = unsafe { std::mem::zeroed::<SYSTEM_POWER_STATUS>() };
+    // SAFETY: status points to a complete writable SYSTEM_POWER_STATUS.
     let success = unsafe { GetSystemPowerStatus(&mut status) != 0 };
 
     if !success {

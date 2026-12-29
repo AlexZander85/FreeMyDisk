@@ -3,7 +3,7 @@ id = "windows_ai_cursor"
 name = "Cursor AI Cache & Workspace Storage"
 category = "ai"
 risk = "safe"
-default_selected = true
+default_selected = false
 verified_rebuildable = true
 verified_at = "2026-09-09"
 author = "FreeMyDisk Team"
@@ -17,10 +17,11 @@ conditions = [
 ]
 
 [targets]
+min_age_hours = 336
 paths = [
     { path = "${app_data}/Cursor/CachedData/*", matcher = "glob" },
     { path = "${app_data}/Cursor/logs/*", matcher = "glob" },
-    { path = "${local_app_data}/cursor-updater/*", matcher = "glob" }
+    { path = "${local_app_data}/cursor-updater/*.tmp", matcher = "glob" }
 ]
 
 [disposal]

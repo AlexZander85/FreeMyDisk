@@ -17,6 +17,7 @@ struct FindHandle(HANDLE);
 impl Drop for FindHandle {
     fn drop(&mut self) {
         if self.0 != INVALID_HANDLE_VALUE {
+            // SAFETY: FindHandle owns this valid search handle and releases it only in Drop.
             unsafe {
                 FindClose(self.0);
             }
@@ -39,7 +40,13 @@ fn large_fetch_is_unsupported(error: u32) -> bool {
     )
 }
 
-fn open_find_handle(dir: &Path, data: &mut WIN32_FIND_DATAW, large_fetch: bool) -> (HANDLE, bool) {
+fn open_find_handle(
+    dir: &Path,
+    data: &mut WIN32_FIND_DATAW,
+    fetch: &std::sync::atomic::AtomicBool,
+) -> HANDLE {
+    use std::sync::atomic::Ordering;
+    let large_fetch = fetch.load(Ordering::Relaxed);
     let mut pattern = dir.to_path_buf();
     pattern.push("*");
     let wide_pattern: Vec<u16> = pattern.as_os_str().encode_wide().chain(Some(0)).collect();
@@ -50,6 +57,7 @@ fn open_find_handle(dir: &Path, data: &mut WIN32_FIND_DATAW, large_fetch: bool) 
         0
     };
 
+    // SAFETY: The terminated search pattern and correctly typed data buffer match FindExInfoBasic.
     let handle = unsafe {
         FindFirstFileExW(
             wide_pattern.as_ptr(),
@@ -62,9 +70,11 @@ fn open_find_handle(dir: &Path, data: &mut WIN32_FIND_DATAW, large_fetch: bool) 
     };
 
     if handle == INVALID_HANDLE_VALUE && large_fetch {
+        // SAFETY: Read the thread-local error immediately after the failed search.
         let err = unsafe { GetLastError() };
         if large_fetch_is_unsupported(err) {
             // Fallback without large fetch
+            // SAFETY: The original pattern and writable data are still live for the retry without large fetch.
             let fallback_handle = unsafe {
                 FindFirstFileExW(
                     wide_pattern.as_ptr(),
@@ -75,11 +85,12 @@ fn open_find_handle(dir: &Path, data: &mut WIN32_FIND_DATAW, large_fetch: bool) 
                     0,
                 )
             };
-            return (fallback_handle, false);
+            fetch.store(false, Ordering::Relaxed);
+            return fallback_handle;
         }
     }
 
-    (handle, large_fetch)
+    handle
 }
 
 /// One entry of a directory listing, taken straight from `WIN32_FIND_DATAW`.
@@ -140,42 +151,46 @@ impl FastDirEntry {
 pub fn win32_list_dir<F>(
     dir: &Path,
     large_fetch: &std::sync::atomic::AtomicBool,
-    mut on_entry: F,
+    on_entry: F,
 ) -> io::Result<()>
 where
     F: FnMut(FastDirEntry),
 {
-    use std::sync::atomic::Ordering;
+    win32_list_dir_filtered(dir, large_fetch, 0, || false, on_entry).map(|_| ())
+}
 
-    let mut data = unsafe { std::mem::zeroed::<WIN32_FIND_DATAW>() };
-    let (raw_handle, supported) =
-        open_find_handle(dir, &mut data, large_fetch.load(Ordering::Relaxed));
-    if !supported {
-        large_fetch.store(false, Ordering::Relaxed);
+/// Counts all entries but only decodes names for directories and files meeting the threshold.
+pub fn win32_list_dir_filtered(
+    dir: &Path,
+    large_fetch: &std::sync::atomic::AtomicBool,
+    min_size: u64,
+    cancelled: impl Fn() -> bool,
+    mut on_entry: impl FnMut(FastDirEntry),
+) -> io::Result<u64> {
+    if cancelled() {
+        return Ok(0);
     }
+    // SAFETY: WIN32_FIND_DATAW accepts zero initialization and the first search fills it before use.
+    let mut data = unsafe { std::mem::zeroed::<WIN32_FIND_DATAW>() };
+    let raw_handle = open_find_handle(dir, &mut data, large_fetch);
     if raw_handle == INVALID_HANDLE_VALUE {
         return Err(io::Error::last_os_error());
     }
     let handle = FindHandle(raw_handle);
-
+    let mut count = 0;
     loop {
-        let len = data
-            .cFileName
-            .iter()
-            .position(|&c| c == 0)
-            .unwrap_or(data.cFileName.len());
-        let name = &data.cFileName[..len];
-        let is_dot = name == [b'.' as u16] || name == [b'.' as u16, b'.' as u16];
-        if !is_dot {
-            let attributes = data.dwFileAttributes;
-            let is_dir = attributes & FILE_ATTRIBUTE_DIRECTORY != 0;
+        let attributes = data.dwFileAttributes;
+        let is_dir = attributes & FILE_ATTRIBUTE_DIRECTORY != 0;
+        let size = (u64::from(data.nFileSizeHigh) << 32) | u64::from(data.nFileSizeLow);
+        let name = &data.cFileName;
+        let dot = b'.' as u16;
+        let is_dot = name[0] == dot && (name[1] == 0 || (name[1] == dot && name[2] == 0));
+        count += u64::from(!is_dot);
+        if !is_dot && (is_dir || size >= min_size) {
+            let len = name.iter().position(|&c| c == 0).unwrap_or(name.len());
             on_entry(FastDirEntry {
-                name: OsString::from_wide(name),
-                size_bytes: if is_dir {
-                    0
-                } else {
-                    (u64::from(data.nFileSizeHigh) << 32) | u64::from(data.nFileSizeLow)
-                },
+                name: OsString::from_wide(&name[..len]),
+                size_bytes: if is_dir { 0 } else { size },
                 is_dir,
                 is_reparse: attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0,
                 reparse_tag: if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
@@ -189,11 +204,15 @@ where
             });
         }
 
+        if cancelled() {
+            break;
+        }
+        // SAFETY: The live FindHandle owns the search and data is exclusively writable.
         if unsafe { FindNextFileW(handle.0, &mut data) } == 0 {
             break;
         }
     }
-    Ok(())
+    Ok(count)
 }
 
 /// Recursively traverses directories using the Win32 `FindFirstFileExW` kernel API.
@@ -208,18 +227,16 @@ where
     F: FnMut(&Path, &str, u64, bool) -> bool, // returns false to skip descending into dir
 {
     let mut pending = vec![root.to_path_buf()];
-    let mut large_fetch_enabled = true;
+    let large_fetch = std::sync::atomic::AtomicBool::new(true);
 
     while let Some(current_dir) = pending.pop() {
         if is_cancelled() {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "Scan cancelled"));
         }
 
+        // SAFETY: The integer and fixed-array output record is zero-valid and read only after success.
         let mut data = unsafe { std::mem::zeroed::<WIN32_FIND_DATAW>() };
-        let (raw_handle, supported) =
-            open_find_handle(&current_dir, &mut data, large_fetch_enabled);
-        large_fetch_enabled = supported;
-
+        let raw_handle = open_find_handle(&current_dir, &mut data, &large_fetch);
         if raw_handle == INVALID_HANDLE_VALUE {
             // Access denied or unreadable directory — skip gracefully without aborting entire scan
             continue;
@@ -261,7 +278,9 @@ where
                 }
             }
 
+            // SAFETY: The search guard is still live and data holds one writable WIN32_FIND_DATAW.
             if unsafe { FindNextFileW(handle.0, &mut data) } == 0 {
+                // SAFETY: The failed FindNextFileW set the calling thread’s error code.
                 let err = unsafe { GetLastError() };
                 if err == ERROR_NO_MORE_FILES {
                     break;
@@ -320,6 +339,27 @@ mod tests {
         assert!(j.is_link());
         let t = entries.iter().find(|e| e.name == "target").unwrap();
         assert!(!t.is_link());
+    }
+
+    #[test]
+    fn filtered_listing_keeps_directories_counts_skipped_files_and_stops_mid_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let fetch = AtomicBool::new(true);
+        std::fs::create_dir(dir.path().join(".sub")).unwrap();
+        std::fs::write(dir.path().join("small"), [1]).unwrap();
+        std::fs::write(dir.path().join("equal"), [1, 2]).unwrap();
+        let mut entries = Vec::new();
+        let total =
+            win32_list_dir_filtered(dir.path(), &fetch, 2, || false, |e| entries.push(e.name))
+                .unwrap();
+        entries.sort();
+        assert_eq!(total, 3);
+        assert_eq!(entries, [".sub", "equal"]);
+        let stop = std::cell::Cell::new(false);
+        let total =
+            win32_list_dir_filtered(dir.path(), &fetch, 0, || stop.get(), |_| stop.set(true))
+                .unwrap();
+        assert_eq!(total, 1);
     }
 
     #[test]

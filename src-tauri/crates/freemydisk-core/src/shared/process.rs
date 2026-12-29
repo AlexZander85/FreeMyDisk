@@ -4,7 +4,10 @@
 /// The app has no console of its own, so without this flag every tool it
 /// starts (rustup, conda, ...) flashes a window.
 pub fn hidden_command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
-    #[allow(unused_mut)]
+    #[allow(
+        unused_mut,
+        reason = "Only Windows mutates the command to hide the console"
+    )]
     let mut cmd = std::process::Command::new(program);
     #[cfg(target_os = "windows")]
     {

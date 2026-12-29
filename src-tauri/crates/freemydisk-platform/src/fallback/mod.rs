@@ -152,7 +152,11 @@ impl crate::traits::PlatformStartup for FallbackPlatform {
     fn list_startup_entries(&self) -> Result<Vec<crate::traits::RawStartupEntry>, PlatformError> {
         Ok(Vec::new())
     }
-    fn set_startup_entry_state(&self, _entry_id: &str, _enable: bool) -> Result<(), PlatformError> {
+    fn set_startup_entry_state(
+        &self,
+        _entry_id: &str,
+        _enable: crate::traits::SettingState,
+    ) -> Result<(), PlatformError> {
         Ok(())
     }
     fn delete_startup_entry(&self, _entry_id: &str) -> Result<(), PlatformError> {
@@ -228,13 +232,19 @@ impl crate::traits::PlatformOptimization for FallbackPlatform {
             file_size_bytes: None,
         })
     }
-    fn set_hibernation_state(&self, _enable: bool) -> Result<(), PlatformError> {
+    fn set_hibernation_state(
+        &self,
+        _enable: crate::traits::SettingState,
+    ) -> Result<(), PlatformError> {
         Ok(())
     }
     fn get_storage_sense_status(&self) -> Result<bool, PlatformError> {
         Ok(false)
     }
-    fn set_storage_sense_state(&self, _enable: bool) -> Result<(), PlatformError> {
+    fn set_storage_sense_state(
+        &self,
+        _enable: crate::traits::SettingState,
+    ) -> Result<(), PlatformError> {
         Ok(())
     }
     fn clean_delivery_optimization_cache(&self) -> Result<u64, PlatformError> {
@@ -249,7 +259,11 @@ impl crate::traits::PlatformOptimization for FallbackPlatform {
     fn get_explorer_settings(&self) -> Result<crate::traits::ExplorerSettings, PlatformError> {
         Ok(crate::traits::ExplorerSettings::default())
     }
-    fn set_explorer_setting(&self, _setting_key: &str, _enable: bool) -> Result<(), PlatformError> {
+    fn set_explorer_setting(
+        &self,
+        _setting_key: &str,
+        _enable: crate::traits::SettingState,
+    ) -> Result<(), PlatformError> {
         Ok(())
     }
 }

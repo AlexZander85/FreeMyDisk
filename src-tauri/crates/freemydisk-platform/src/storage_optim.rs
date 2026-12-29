@@ -22,6 +22,7 @@ pub fn detect_drive_media(drive_letter: char) -> DriveMedia {
     let path_str = format!(r"\\.\{}:", drive_letter.to_ascii_uppercase());
     let wide_path: Vec<u16> = path_str.encode_utf16().chain(Some(0)).collect();
 
+    // SAFETY: wide_path is terminated and no pointer arguments are retained.
     let handle = unsafe {
         CreateFileW(
             wide_path.as_ptr(),
@@ -38,13 +39,16 @@ pub fn detect_drive_media(drive_letter: char) -> DriveMedia {
         return DriveMedia::Unknown;
     }
 
+    // SAFETY: STORAGE_PROPERTY_QUERY is a zero-valid C record with its property fields set below.
     let mut query = unsafe { std::mem::zeroed::<STORAGE_PROPERTY_QUERY>() };
     query.PropertyId = StorageDeviceSeekPenaltyProperty;
     query.QueryType = PropertyStandardQuery;
 
+    // SAFETY: The descriptor contains only integer fields and is filled before use.
     let mut descriptor = unsafe { std::mem::zeroed::<DEVICE_SEEK_PENALTY_DESCRIPTOR>() };
     let mut bytes_returned = 0u32;
 
+    // SAFETY: The device is open synchronously and the distinct buffers match their supplied byte sizes.
     let result = unsafe {
         DeviceIoControl(
             handle,
@@ -58,9 +62,10 @@ pub fn detect_drive_media(drive_letter: char) -> DriveMedia {
         )
     };
 
+    // SAFETY: The synchronous query has finished and this is the only close of the device.
     unsafe { CloseHandle(handle) };
 
-    if result != 0 {
+    if result != 0 && bytes_returned as usize >= std::mem::size_of_val(&descriptor) {
         // IncursSeekPenalty == 0 -> SSD (No seek penalty)
         // IncursSeekPenalty == 1 -> HDD (Has mechanical seek penalty)
         if descriptor.IncursSeekPenalty == 0 {

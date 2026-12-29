@@ -11,10 +11,14 @@ impl PlatformStartup for MockStartupPlatform {
         Ok(self.entries.lock().unwrap().clone())
     }
 
-    fn set_startup_entry_state(&self, entry_id: &str, enable: bool) -> Result<(), PlatformError> {
+    fn set_startup_entry_state(
+        &self,
+        entry_id: &str,
+        enable: freemydisk_platform::SettingState,
+    ) -> Result<(), PlatformError> {
         let mut list = self.entries.lock().unwrap();
         if let Some(item) = list.iter_mut().find(|e| e.id == entry_id) {
-            item.enabled = enable;
+            item.enabled = enable.is_enabled();
             Ok(())
         } else {
             Err(PlatformError::OperationFailed(format!(
@@ -101,7 +105,10 @@ fn test_startup_impact_and_critical_protection() {
     assert!(!utility.is_critical);
 
     // Test safety invariant: critical system items CANNOT be disabled
-    let disable_res = service.toggle_startup_item("hklm:run:WindowsDefender", false);
+    let disable_res = service.toggle_startup_item(
+        "hklm:run:WindowsDefender",
+        freemydisk_platform::SettingState::DISABLED,
+    );
     assert!(disable_res.is_err());
     assert!(disable_res
         .unwrap_err()
@@ -109,7 +116,10 @@ fn test_startup_impact_and_critical_protection() {
 
     // Non-critical items CAN be disabled
     assert!(service
-        .toggle_startup_item("hkcu:run:Spotify", false)
+        .toggle_startup_item(
+            "hkcu:run:Spotify",
+            freemydisk_platform::SettingState::DISABLED
+        )
         .is_ok());
     let updated_items = service.list_startup_items().unwrap();
     let updated_spotify = updated_items.iter().find(|i| i.name == "Spotify").unwrap();

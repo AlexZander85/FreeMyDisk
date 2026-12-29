@@ -3,7 +3,7 @@ id = "windows_system_app_updaters"
 name = "Application Auto-Updater Staging"
 category = "system"
 risk = "safe"
-default_selected = true
+default_selected = false
 verified_rebuildable = true
 verified_at = "2026-09-09"
 author = "FreeMyDisk Team"
@@ -16,10 +16,10 @@ conditions = [
 ]
 
 [targets]
+min_age_hours = 504
 paths = [
-    { path = "${local_app_data}/*-updater/pending/*", matcher = "glob" },
-    { path = "${local_app_data}/local-updater/*", matcher = "glob" },
-    { path = "${local_app_data}/sparkle-updater/*", matcher = "glob" }
+    { path = "${local_app_data}/local-updater/*.tmp", matcher = "glob" },
+    { path = "${local_app_data}/sparkle-updater/*.tmp", matcher = "glob" }
 ]
 
 [disposal]

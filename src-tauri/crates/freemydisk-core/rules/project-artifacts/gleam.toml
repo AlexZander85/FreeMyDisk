@@ -1,0 +1,13 @@
+[project]
+id = "project_gleam"
+name = "Gleam"
+description = "Gleam downloaded build packages"
+
+[[detection]]
+marker_file = "gleam.toml"
+
+[[artifacts]]
+relative_path = "build/packages"
+category = "dependencies"
+risk = "caution"
+verified_rebuildable = true

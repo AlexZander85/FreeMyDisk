@@ -93,3 +93,33 @@ fn test_storage_analyzer_scan_hierarchy() {
     let json = StorageAnalyzer::export_to_json(&tree).unwrap();
     assert!(json.contains("FolderA"));
 }
+
+fn has_file_node(node: &freemydisk_core::storage::analyzer::StorageTreeNode) -> bool {
+    !node.is_dir || node.children.iter().any(has_file_node)
+}
+
+#[test]
+fn dirs_only_scan_keeps_exact_totals_without_file_nodes() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let nested = root.join("a").join("b");
+    fs::create_dir_all(&nested).unwrap();
+    fs::write(root.join("one.bin"), vec![0u8; 1024]).unwrap();
+    fs::write(nested.join("two.bin"), vec![0u8; 4096]).unwrap();
+
+    let platform = MockPlatform::new();
+    let cancel = CancellationToken::new();
+    let full = StorageAnalyzer::scan_directory(root, 4, &platform, &cancel).unwrap();
+    let dirs_only =
+        StorageAnalyzer::scan_directory_dirs_with_progress(root, 4, &platform, &cancel, |_| {})
+            .unwrap();
+
+    assert_eq!(dirs_only.size_bytes, full.size_bytes);
+    assert_eq!(dirs_only.file_count, full.file_count);
+    assert_eq!(dirs_only.dir_count, full.dir_count);
+    assert!(has_file_node(&full), "full scan still shows files");
+    assert!(
+        !has_file_node(&dirs_only),
+        "dirs-only scan allocates no file nodes"
+    );
+}

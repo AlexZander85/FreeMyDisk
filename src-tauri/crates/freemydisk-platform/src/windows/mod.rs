@@ -1,4 +1,6 @@
 pub mod applications;
+pub mod disk_cleanup;
+pub mod file_layout;
 pub mod maintenance;
 pub mod optimization;
 pub mod privacy;
@@ -28,15 +30,15 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
 };
-use windows_sys::Win32::System::Registry::{
-    RegCloseKey, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY, HKEY_LOCAL_MACHINE,
-    KEY_READ, KEY_SET_VALUE, REG_MULTI_SZ,
-};
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, SetPriorityClass, BELOW_NORMAL_PRIORITY_CLASS, IDLE_PRIORITY_CLASS,
     NORMAL_PRIORITY_CLASS,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+use winreg::{
+    enums::{HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, REG_MULTI_SZ},
+    RegKey, RegValue,
+};
 
 pub struct WindowsPlatform;
 
@@ -66,6 +68,7 @@ impl WindowsPlatform {
             ullAvailExtendedVirtual: 0,
         };
 
+        // SAFETY: mem has the required dwLength and is exclusively borrowed for the call.
         unsafe {
             GlobalMemoryStatusEx(&mut mem);
         }
@@ -79,8 +82,6 @@ impl WindowsPlatform {
         // On Windows 11, Microsoft retains ProductName as "Windows 10 ..." for legacy application compatibility.
         // We dynamically inspect CurrentBuild / CurrentBuildNumber: if build >= 22000, it is genuinely Windows 11.
         let os_name = {
-            use winreg::enums::HKEY_LOCAL_MACHINE;
-            use winreg::RegKey;
             let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
             if let Ok(key) = hklm.open_subkey(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion") {
                 let raw_name: String = key
@@ -128,8 +129,26 @@ impl WindowsPlatform {
     }
 }
 
+fn remove_cache_file(path: &Path) -> std::io::Result<u64> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        other => other?,
+    };
+    if crate::traits::is_link_or_reparse_point(path) {
+        return Ok(0);
+    }
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(meta.len()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(e) => Err(e),
+    }
+}
+
 impl PlatformFilesystem for WindowsPlatform {
-    #[allow(clippy::permissions_set_readonly_false)]
+    #[allow(
+        clippy::permissions_set_readonly_false,
+        reason = "Windows uses this to clear FILE_ATTRIBUTE_READONLY"
+    )]
     fn trash_path(&self, path: &Path) -> Result<(), PlatformError> {
         // Resolve only the parent folder. Canonicalizing the whole path would follow
         // a symlink or junction and send its target (real user data) to the bin.
@@ -140,7 +159,7 @@ impl PlatformFilesystem for WindowsPlatform {
                 let mut permissions = metadata.permissions();
                 if permissions.readonly() {
                     permissions.set_readonly(false);
-                    let _ = std::fs::set_permissions(&clean, permissions);
+                    std::fs::set_permissions(&clean, permissions)?;
                 }
             }
         }
@@ -159,6 +178,7 @@ impl PlatformFilesystem for WindowsPlatform {
             .encode_wide()
             .chain(std::iter::once(0))
             .collect();
+        // SAFETY: wide contains the path and a trailing NUL for the duration of the query.
         let attrs = unsafe { GetFileAttributesW(wide.as_ptr()) };
         if attrs == u32::MAX {
             return Ok(false);
@@ -179,9 +199,11 @@ impl PlatformFilesystem for WindowsPlatform {
             use windows_sys::Win32::Storage::FileSystem::{
                 FindClose, FindFirstFileW, WIN32_FIND_DATAW,
             };
+            // SAFETY: WIN32_FIND_DATAW is a zero-valid output record and wide is a terminated path.
             let mut find_data: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
             let handle = unsafe { FindFirstFileW(wide.as_ptr(), &mut find_data) };
             if handle != windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
+                // SAFETY: This search handle is valid and is consumed exactly once.
                 unsafe { FindClose(handle) };
                 let tag = find_data.dwReserved0;
                 const IO_REPARSE_TAG_CLOUD: u32 = 0x9000001A;
@@ -208,8 +230,10 @@ impl PlatformFilesystem for WindowsPlatform {
             .open(path)?;
 
         let handle = file.as_raw_handle() as HANDLE;
+        // SAFETY: The live File owns the handle and the zeroed output contains only integer fields.
         let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
 
+        // SAFETY: The File remains open and info is exclusively writable.
         let success = unsafe { GetFileInformationByHandle(handle, &mut info) };
         if success == 0 {
             return Err(PlatformError::Io(std::io::Error::last_os_error()));
@@ -253,6 +277,7 @@ impl PlatformFilesystem for WindowsPlatform {
         };
 
         let mut volumes = Vec::new();
+        // SAFETY: GetLogicalDrives takes no pointers or handles.
         let mask = unsafe { GetLogicalDrives() };
         for i in 0..26 {
             if (mask & (1 << i)) != 0 {
@@ -261,6 +286,7 @@ impl PlatformFilesystem for WindowsPlatform {
                 let wide_root: Vec<u16> =
                     root_str.encode_utf16().chain(std::iter::once(0)).collect();
 
+                // SAFETY: wide_root is a live NUL-terminated drive root.
                 let drive_type = unsafe { GetDriveTypeW(wide_root.as_ptr()) };
                 let is_removable = drive_type == 2; // DRIVE_REMOVABLE
 
@@ -268,6 +294,7 @@ impl PlatformFilesystem for WindowsPlatform {
                 let mut total_bytes: u64 = 0;
                 let mut total_free: u64 = 0;
 
+                // SAFETY: The root string and all three distinct u64 outputs live through the call.
                 let success = unsafe {
                     GetDiskFreeSpaceExW(
                         wide_root.as_ptr(),
@@ -281,6 +308,7 @@ impl PlatformFilesystem for WindowsPlatform {
                     let mut vol_name_buf: [u16; 260] = [0; 260];
                     let mut fs_name_buf: [u16; 260] = [0; 260];
 
+                    // SAFETY: Both UTF-16 buffers are writable for their stated capacities and unused outputs are null.
                     unsafe {
                         GetVolumeInformationW(
                             wide_root.as_ptr(),
@@ -325,6 +353,7 @@ impl PlatformFilesystem for WindowsPlatform {
     }
 
     fn refresh_shell(&self) -> Result<(), PlatformError> {
+        // SAFETY: SHCNE_ASSOCCHANGED takes no item identifiers.
         unsafe {
             windows_sys::Win32::UI::Shell::SHChangeNotify(
                 windows_sys::Win32::UI::Shell::SHCNE_ASSOCCHANGED as i32,
@@ -337,263 +366,106 @@ impl PlatformFilesystem for WindowsPlatform {
     }
 }
 
-const SESSION_MANAGER_KEY: &[u16] = &[
-    'S' as u16,
-    'Y' as u16,
-    'S' as u16,
-    'T' as u16,
-    'E' as u16,
-    'M' as u16,
-    '\\' as u16,
-    'C' as u16,
-    'u' as u16,
-    'r' as u16,
-    'r' as u16,
-    'e' as u16,
-    'n' as u16,
-    't' as u16,
-    'C' as u16,
-    'o' as u16,
-    'n' as u16,
-    't' as u16,
-    'r' as u16,
-    'o' as u16,
-    'l' as u16,
-    'S' as u16,
-    'e' as u16,
-    't' as u16,
-    '\\' as u16,
-    'C' as u16,
-    'o' as u16,
-    'n' as u16,
-    't' as u16,
-    'r' as u16,
-    'o' as u16,
-    'l' as u16,
-    '\\' as u16,
-    'S' as u16,
-    'e' as u16,
-    's' as u16,
-    's' as u16,
-    'i' as u16,
-    'o' as u16,
-    'n' as u16,
-    ' ' as u16,
-    'M' as u16,
-    'a' as u16,
-    'n' as u16,
-    'a' as u16,
-    'g' as u16,
-    'e' as u16,
-    'r' as u16,
-    0,
-];
+const SESSION_MANAGER_KEY: &str = r"SYSTEM\CurrentControlSet\Control\Session Manager";
+const PENDING_RENAME_VAL: &str = "PendingFileRenameOperations";
 
-const PENDING_RENAME_VAL: &[u16] = &[
-    'P' as u16, 'e' as u16, 'n' as u16, 'd' as u16, 'i' as u16, 'n' as u16, 'g' as u16, 'F' as u16,
-    'i' as u16, 'l' as u16, 'e' as u16, 'R' as u16, 'e' as u16, 'n' as u16, 'a' as u16, 'm' as u16,
-    'e' as u16, 'O' as u16, 'p' as u16, 'e' as u16, 'r' as u16, 'a' as u16, 't' as u16, 'i' as u16,
-    'o' as u16, 'n' as u16, 's' as u16, 0,
-];
+// PendingFileRenameOperations stores source/target pairs. An empty target means deletion.
+fn pending_pairs(value: &RegValue) -> Result<Vec<(String, String)>, PlatformError> {
+    let malformed =
+        || PlatformError::OperationFailed("Invalid PendingFileRenameOperations data".into());
+    if value.vtype != REG_MULTI_SZ || value.bytes.len() % 2 != 0 {
+        return Err(malformed());
+    }
+    let units: Vec<_> = value
+        .bytes
+        .chunks_exact(2)
+        .map(|b| u16::from_le_bytes([b[0], b[1]]))
+        .collect();
+    if !units.ends_with(&[0, 0]) {
+        return Err(malformed());
+    }
+    let mut strings = units[..units.len() - 1].split(|u| *u == 0);
+    let mut pairs = Vec::new();
+    while let Some(source) = strings.next() {
+        if source.is_empty() {
+            if strings.any(|s| !s.is_empty()) {
+                return Err(malformed());
+            }
+            break;
+        }
+        let target = strings.next().ok_or_else(malformed)?;
+        pairs.push((
+            String::from_utf16(source).map_err(|_| malformed())?,
+            String::from_utf16(target).map_err(|_| malformed())?,
+        ));
+    }
+    Ok(pairs)
+}
+
+fn pending_value(pairs: &[(String, String)]) -> RegValue {
+    let mut bytes = Vec::new();
+    for (source, target) in pairs {
+        for s in [source, target] {
+            bytes.extend(s.encode_utf16().chain([0]).flat_map(u16::to_le_bytes));
+        }
+    }
+    if pairs.is_empty() {
+        bytes.extend([0, 0]);
+    }
+    bytes.extend([0, 0]);
+    RegValue {
+        bytes,
+        vtype: REG_MULTI_SZ,
+    }
+}
+
+fn pending_operations(key: &RegKey) -> Result<Vec<(String, String)>, PlatformError> {
+    match key.get_raw_value(PENDING_RENAME_VAL) {
+        Ok(value) => pending_pairs(&value),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e.into()),
+    }
+}
 
 impl PlatformRebootQueue for WindowsPlatform {
     fn list_pending_deletions(&self) -> Result<Vec<PendingRebootDeletion>, PlatformError> {
-        let mut hkey: HKEY = std::ptr::null_mut();
-        let status = unsafe {
-            RegOpenKeyExW(
-                HKEY_LOCAL_MACHINE,
-                SESSION_MANAGER_KEY.as_ptr(),
-                0,
-                KEY_READ,
-                &mut hkey,
-            )
-        };
-
-        if status != 0 {
-            return Ok(Vec::new());
-        }
-
-        let mut data_type: u32 = 0;
-        let mut data_size: u32 = 0;
-
-        let query_status = unsafe {
-            RegQueryValueExW(
-                hkey,
-                PENDING_RENAME_VAL.as_ptr(),
-                std::ptr::null_mut(),
-                &mut data_type,
-                std::ptr::null_mut(),
-                &mut data_size,
-            )
-        };
-
-        if query_status != 0 || data_type != REG_MULTI_SZ || data_size == 0 {
-            unsafe { RegCloseKey(hkey) };
-            return Ok(Vec::new());
-        }
-
-        let num_u16s = (data_size / 2) as usize;
-        let mut buffer: Vec<u16> = vec![0; num_u16s];
-
-        let read_status = unsafe {
-            RegQueryValueExW(
-                hkey,
-                PENDING_RENAME_VAL.as_ptr(),
-                std::ptr::null_mut(),
-                &mut data_type,
-                buffer.as_mut_ptr() as *mut u8,
-                &mut data_size,
-            )
-        };
-
-        unsafe { RegCloseKey(hkey) };
-
-        if read_status != 0 {
-            return Ok(Vec::new());
-        }
-
-        // Multi-SZ parsing: null-terminated strings ending with double null
-        let mut strings = Vec::new();
-        let mut current = Vec::new();
-        for &val in &buffer {
-            if val == 0 {
-                if !current.is_empty() {
-                    strings.push(String::from_utf16_lossy(&current));
-                    current.clear();
-                }
-            } else {
-                current.push(val);
-            }
-        }
-
-        // In PendingFileRenameOperations, entries come in pairs:
-        // [Source Path, Target Path]
-        // If Target Path is empty or null, it represents a DELETION on reboot.
+        let key = RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey(SESSION_MANAGER_KEY)?;
         let mut pending = Vec::new();
-        let mut i = 0;
-        while i < strings.len() {
-            let source = &strings[i];
-            let target = strings.get(i + 1).map(|s| s.as_str()).unwrap_or("");
-            if target.is_empty() {
-                let clean_path = source.trim_start_matches(r"\??\");
-                let pb = PathBuf::from(clean_path);
-                let size = std::fs::metadata(&pb).map(|m| m.len()).ok();
-                pending.push(PendingRebootDeletion {
-                    path: pb,
-                    size_bytes: size,
-                    scheduled_at: None,
-                    holding_process: None,
-                });
+        for (source, target) in pending_operations(&key)? {
+            if !target.is_empty() {
+                continue;
             }
-            i += 2;
+            let path = PathBuf::from(source.trim_start_matches(r"\??\"));
+            pending.push(PendingRebootDeletion {
+                size_bytes: std::fs::metadata(&path).map(|m| m.len()).ok(),
+                path,
+                scheduled_at: None,
+                holding_process: None,
+            });
         }
-
         Ok(pending)
     }
 
     fn cancel_pending_deletion(&self, path: &Path) -> Result<(), PlatformError> {
-        let path_str = path.to_string_lossy();
-        let mut hkey: HKEY = std::ptr::null_mut();
-        let status = unsafe {
-            RegOpenKeyExW(
-                HKEY_LOCAL_MACHINE,
-                SESSION_MANAGER_KEY.as_ptr(),
-                0,
-                KEY_READ | KEY_SET_VALUE,
-                &mut hkey,
-            )
-        };
-
-        if status != 0 {
-            return Err(PlatformError::ElevationRequired(
-                "Canceling reboot deletion requires administrative permissions to update the registry.".into(),
-            ));
+        let key = RegKey::predef(HKEY_LOCAL_MACHINE)
+            .open_subkey_with_flags(SESSION_MANAGER_KEY, KEY_READ | KEY_SET_VALUE)
+            .map_err(|e| {
+                PlatformError::ElevationRequired(format!(
+                    "Cannot open the reboot queue for writing: {e}"
+                ))
+            })?;
+        let mut pairs = pending_operations(&key)?;
+        let original = pairs.len();
+        let requested = path.to_string_lossy();
+        pairs.retain(|(source, target)| {
+            !target.is_empty()
+                || !source
+                    .trim_start_matches(r"\??\")
+                    .eq_ignore_ascii_case(&requested)
+        });
+        if pairs.len() != original {
+            key.set_raw_value(PENDING_RENAME_VAL, &pending_value(&pairs))?;
         }
-
-        let mut data_type: u32 = 0;
-        let mut data_size: u32 = 0;
-        let query_status = unsafe {
-            RegQueryValueExW(
-                hkey,
-                PENDING_RENAME_VAL.as_ptr(),
-                std::ptr::null_mut(),
-                &mut data_type,
-                std::ptr::null_mut(),
-                &mut data_size,
-            )
-        };
-
-        if query_status != 0 || data_size == 0 {
-            unsafe { RegCloseKey(hkey) };
-            return Ok(());
-        }
-
-        let num_u16s = (data_size / 2) as usize;
-        let mut buffer: Vec<u16> = vec![0; num_u16s];
-        unsafe {
-            RegQueryValueExW(
-                hkey,
-                PENDING_RENAME_VAL.as_ptr(),
-                std::ptr::null_mut(),
-                &mut data_type,
-                buffer.as_mut_ptr() as *mut u8,
-                &mut data_size,
-            );
-        };
-
-        let mut strings = Vec::new();
-        let mut current = Vec::new();
-        for &val in &buffer {
-            if val == 0 {
-                if !current.is_empty() {
-                    strings.push(String::from_utf16_lossy(&current));
-                    current.clear();
-                }
-            } else {
-                current.push(val);
-            }
-        }
-
-        let mut new_strings = Vec::new();
-        let mut i = 0;
-        while i < strings.len() {
-            let src = &strings[i];
-            let tgt = strings.get(i + 1).map(|s| s.as_str()).unwrap_or("");
-            let clean_src = src.trim_start_matches(r"\??\");
-            if !clean_src.eq_ignore_ascii_case(&path_str) {
-                new_strings.push(src.clone());
-                new_strings.push(tgt.to_string());
-            }
-            i += 2;
-        }
-
-        let mut new_buffer: Vec<u16> = Vec::new();
-        for s in new_strings {
-            new_buffer.extend(s.encode_utf16());
-            new_buffer.push(0);
-        }
-        new_buffer.push(0); // Final double null terminator
-
-        let write_status = unsafe {
-            RegSetValueExW(
-                hkey,
-                PENDING_RENAME_VAL.as_ptr(),
-                0,
-                REG_MULTI_SZ,
-                new_buffer.as_ptr() as *const u8,
-                (new_buffer.len() * 2) as u32,
-            )
-        };
-
-        unsafe { RegCloseKey(hkey) };
-
-        if write_status != 0 {
-            return Err(PlatformError::OperationFailed(format!(
-                "RegSetValueExW failed with code {}",
-                write_status
-            )));
-        }
-
         Ok(())
     }
 }
@@ -605,6 +477,7 @@ pub fn is_elevated_windows() -> bool {
     };
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
+    // SAFETY: The token is checked before use, elevation has its exact byte size and the token is closed once.
     unsafe {
         let mut token_handle: windows_sys::Win32::Foundation::HANDLE = std::ptr::null_mut();
         if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token_handle) == 0 {
@@ -635,6 +508,7 @@ impl PlatformElevation for WindowsPlatform {
 
 impl PlatformIoPriority for WindowsPlatform {
     fn set_background_idle_priority(&self) -> Result<(), PlatformError> {
+        // SAFETY: The current-process pseudo-handle is valid for SetPriorityClass and is never closed.
         let handle = unsafe { GetCurrentProcess() };
         let success = unsafe { SetPriorityClass(handle, IDLE_PRIORITY_CLASS) };
         if success == 0 {
@@ -644,6 +518,7 @@ impl PlatformIoPriority for WindowsPlatform {
     }
 
     fn set_below_normal_priority(&self) -> Result<(), PlatformError> {
+        // SAFETY: The current-process pseudo-handle is valid for SetPriorityClass and is never closed.
         let handle = unsafe { GetCurrentProcess() };
         let success = unsafe { SetPriorityClass(handle, BELOW_NORMAL_PRIORITY_CLASS) };
         if success == 0 {
@@ -653,6 +528,7 @@ impl PlatformIoPriority for WindowsPlatform {
     }
 
     fn set_normal_priority(&self) -> Result<(), PlatformError> {
+        // SAFETY: The current-process pseudo-handle is valid for SetPriorityClass and is never closed.
         let handle = unsafe { GetCurrentProcess() };
         let success = unsafe { SetPriorityClass(handle, NORMAL_PRIORITY_CLASS) };
         if success == 0 {
@@ -662,14 +538,17 @@ impl PlatformIoPriority for WindowsPlatform {
     }
 
     fn seconds_since_last_input(&self) -> Result<u64, PlatformError> {
+        // SAFETY: LASTINPUTINFO is integer-only and its size is initialized before the query.
         let mut lii: LASTINPUTINFO = unsafe { std::mem::zeroed() };
         lii.cbSize = std::mem::size_of::<LASTINPUTINFO>() as u32;
 
+        // SAFETY: lii is a writable LASTINPUTINFO with cbSize set.
         let success = unsafe { GetLastInputInfo(&mut lii) };
         if success == 0 {
             return Err(PlatformError::Io(std::io::Error::last_os_error()));
         }
 
+        // SAFETY: GetTickCount has no arguments or caller-owned resources.
         let tick = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount() };
         let elapsed_ms = tick.saturating_sub(lii.dwTime);
         Ok((elapsed_ms / 1000) as u64)
@@ -681,7 +560,11 @@ impl PlatformStartup for WindowsPlatform {
         startup::WindowsStartupHandler::new().list_startup_entries()
     }
 
-    fn set_startup_entry_state(&self, entry_id: &str, enable: bool) -> Result<(), PlatformError> {
+    fn set_startup_entry_state(
+        &self,
+        entry_id: &str,
+        enable: crate::traits::SettingState,
+    ) -> Result<(), PlatformError> {
         startup::WindowsStartupHandler::new().set_startup_entry_state(entry_id, enable)
     }
 
@@ -697,6 +580,10 @@ impl PlatformApplications for WindowsPlatform {
 
     fn list_running_processes(&self) -> Result<Vec<RawRunningProcess>, PlatformError> {
         applications::WindowsApplicationsHandler::new().list_running_processes()
+    }
+
+    fn get_locking_processes(&self, path: &Path) -> Result<Vec<RawRunningProcess>, PlatformError> {
+        applications::WindowsApplicationsHandler::new().get_locking_processes(path)
     }
 
     fn terminate_process(&self, pid: u32) -> Result<(), PlatformError> {
@@ -767,7 +654,10 @@ impl PlatformOptimization for WindowsPlatform {
         optimization::WindowsOptimizationHandler::new().get_hibernation_status()
     }
 
-    fn set_hibernation_state(&self, enable: bool) -> Result<(), PlatformError> {
+    fn set_hibernation_state(
+        &self,
+        enable: crate::traits::SettingState,
+    ) -> Result<(), PlatformError> {
         optimization::WindowsOptimizationHandler::new().set_hibernation_state(enable)
     }
 
@@ -775,7 +665,10 @@ impl PlatformOptimization for WindowsPlatform {
         optimization::WindowsOptimizationHandler::new().get_storage_sense_status()
     }
 
-    fn set_storage_sense_state(&self, enable: bool) -> Result<(), PlatformError> {
+    fn set_storage_sense_state(
+        &self,
+        enable: crate::traits::SettingState,
+    ) -> Result<(), PlatformError> {
         optimization::WindowsOptimizationHandler::new().set_storage_sense_state(enable)
     }
 
@@ -791,7 +684,11 @@ impl PlatformOptimization for WindowsPlatform {
         optimization::WindowsOptimizationHandler::new().get_explorer_settings()
     }
 
-    fn set_explorer_setting(&self, setting_key: &str, enable: bool) -> Result<(), PlatformError> {
+    fn set_explorer_setting(
+        &self,
+        setting_key: &str,
+        enable: crate::traits::SettingState,
+    ) -> Result<(), PlatformError> {
         optimization::WindowsOptimizationHandler::new().set_explorer_setting(setting_key, enable)
     }
 
@@ -801,3 +698,24 @@ impl PlatformOptimization for WindowsPlatform {
 }
 
 use std::os::windows::ffi::OsStrExt;
+
+#[cfg(test)]
+mod reboot_queue_tests {
+    use super::*;
+    #[test]
+    fn preserves_empty_targets_and_rejects_malformed_values() {
+        let pairs = vec![
+            ("one".into(), String::new()),
+            ("two".into(), "new".into()),
+            ("three".into(), String::new()),
+        ];
+        let mut data = pending_value(&pairs);
+        assert_eq!(pending_pairs(&data).unwrap(), pairs);
+        assert!(pending_pairs(&pending_value(&[])).unwrap().is_empty());
+        data.bytes.pop();
+        assert!(pending_pairs(&data).is_err());
+        data.bytes.pop();
+        data.bytes.truncate(6);
+        assert!(pending_pairs(&data).is_err());
+    }
+}

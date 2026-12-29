@@ -44,3 +44,14 @@ w-soft/
 
 # Local AI assistant notes
 CLAUDE.md
+
+# Local workspace research & agent state
+research/
+.ag/
+/graft/.cache/
+/.trail/
+*.bak
+*.old
+*.tmp
+*.pdb
+*.tsbuildinfo

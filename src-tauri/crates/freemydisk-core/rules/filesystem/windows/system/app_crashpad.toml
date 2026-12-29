@@ -1,0 +1,27 @@
+[rule]
+id = "app_crashpad"
+name = "Application Crashpad Crash Reports"
+category = "system"
+risk = "safe"
+default_selected = true
+verified_rebuildable = true
+verified_at = "2026-12-10"
+author = "DiskSpace"
+description = "Diagnostic Crashpad crash dump reports accumulated by Electron apps and Chromium browsers inside AppData"
+platform = "windows"
+
+[applicability]
+conditions = [
+    { type = "path_exists", path = "${local_app_data}" }
+]
+
+[targets]
+paths = [
+    { path = "${local_app_data}/*/Crashpad/reports/*", matcher = "glob" },
+    { path = "${app_data}/*/Crashpad/reports/*", matcher = "glob" },
+    { path = "${local_app_data}/*/*/Crashpad/reports/*", matcher = "glob" }
+]
+
+[disposal]
+default_action = "permanent"
+protect_subpaths = ["*/Microsoft/*", "*/Windows/*"]

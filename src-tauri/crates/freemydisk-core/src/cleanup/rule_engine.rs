@@ -77,14 +77,12 @@ const BUILTIN_TOMLS: &[&str] = &[
     include_str!("../../rules/filesystem/windows/ai/openwebui.toml"),
     include_str!("../../rules/filesystem/windows/application/adobe.toml"),
     include_str!("../../rules/filesystem/windows/application/battle_net.toml"),
-    include_str!("../../rules/filesystem/windows/application/chatgpt.toml"),
     include_str!("../../rules/filesystem/windows/application/creative_cloud.toml"),
     include_str!("../../rules/filesystem/windows/application/discord.toml"),
     include_str!("../../rules/filesystem/windows/application/discord_canary.toml"),
     include_str!("../../rules/filesystem/windows/application/dropbox.toml"),
     include_str!("../../rules/filesystem/windows/application/ea_app.toml"),
     include_str!("../../rules/filesystem/windows/application/electron_apps.toml"),
-    include_str!("../../rules/filesystem/windows/application/electron_updater.toml"),
     include_str!("../../rules/filesystem/windows/application/epic_games.toml"),
     include_str!("../../rules/filesystem/windows/application/figma.toml"),
     include_str!("../../rules/filesystem/windows/application/gog.toml"),
@@ -171,14 +169,16 @@ const BUILTIN_TOMLS: &[&str] = &[
     include_str!("../../rules/filesystem/windows/development/uv.toml"),
     include_str!("../../rules/filesystem/windows/development/visual_studio.toml"),
     include_str!("../../rules/filesystem/windows/development/yarn.toml"),
+    include_str!("../../rules/filesystem/windows/system/app_crashpad.toml"),
     include_str!("../../rules/filesystem/windows/system/crash_dumps.toml"),
-    include_str!("../../rules/filesystem/windows/system/d3d_shaders.toml"),
     include_str!("../../rules/filesystem/windows/system/delivery_optimization.toml"),
     include_str!("../../rules/filesystem/windows/system/event_logs.toml"),
     include_str!("../../rules/filesystem/windows/system/font_cache.toml"),
     include_str!("../../rules/filesystem/windows/system/installer_cache.toml"),
     include_str!("../../rules/filesystem/windows/system/search_index_temp.toml"),
     include_str!("../../rules/filesystem/windows/system/shader_cache.toml"),
+    include_str!("../../rules/filesystem/windows/system/nvidia_locallow.toml"),
+    include_str!("../../rules/filesystem/windows/system/squirrel_temp.toml"),
     include_str!("../../rules/filesystem/windows/system/stale_downloads.toml"),
     include_str!("../../rules/filesystem/windows/system/temp.toml"),
     include_str!("../../rules/filesystem/windows/system/thumbnails.toml"),
@@ -258,6 +258,9 @@ impl RuleEngine {
     }
 
     pub fn is_applicable(rule: &CleanupRuleDefinition) -> bool {
+        if rule.rule.id == "windows_system_installer_patch_cache" {
+            return false;
+        }
         let platform = rule.rule.platform.to_ascii_lowercase();
         #[cfg(not(any(target_os = "windows", target_os = "macos")))]
         let _ = platform;
@@ -296,26 +299,45 @@ impl RuleEngine {
             return Err(CoreError::Cancelled);
         }
 
-        if !Self::is_applicable(rule) {
-            return Ok(RuleScanSummary {
-                rule_id: rule.rule.id.clone(),
-                rule_name: rule.rule.name.clone(),
-                category: rule.rule.category.clone(),
-                risk: rule.rule.risk.clone(),
-                verified_rebuildable: rule.rule.verified_rebuildable,
-                default_action: rule.disposal.default_action.clone(),
+        let template = RuleScanCandidate {
+            path: PathBuf::new(),
+            size_bytes: 0,
+            is_dir: false,
+            rule_id: rule.rule.id.clone(),
+            rule_name: rule.rule.name.clone(),
+            category: rule.rule.category.clone(),
+            risk: rule.rule.risk.clone(),
+            verified_rebuildable: rule.rule.verified_rebuildable,
+            default_action: rule.disposal.default_action.clone(),
+            protect_subpaths: rule.disposal.protect_subpaths.to_vec(),
+        };
+        let summarize = |template: RuleScanCandidate,
+                         total_bytes,
+                         total_items,
+                         all_candidates: Vec<RuleScanCandidate>| {
+            let candidates =
+                all_candidates[..all_candidates.len().min(MAX_PREVIEW_CANDIDATES)].to_vec();
+            RuleScanSummary {
+                rule_id: template.rule_id,
+                rule_name: template.rule_name,
+                category: template.category,
+                risk: template.risk,
+                verified_rebuildable: template.verified_rebuildable,
+                default_action: template.default_action,
                 default_selected: rule.rule.default_selected,
-                total_bytes: 0,
-                total_items: 0,
-                candidates: Vec::new(),
+                total_bytes,
+                total_items,
+                candidates,
                 is_locked_by_process: false,
                 locking_process_name: None,
                 locking_processes: rule.rule.locking_processes.clone(),
-                all_candidates: Vec::new(),
-            });
+                all_candidates,
+            }
+        };
+        if !Self::is_applicable(rule) {
+            return Ok(summarize(template, 0, 0, Vec::new()));
         }
 
-        let mut candidates = Vec::new();
         let mut all_candidates = Vec::new();
         let mut total_bytes = 0u64;
         let mut total_items = 0usize;
@@ -360,40 +382,19 @@ impl RuleEngine {
             total_bytes += measured.size;
             total_items += measured.count.max(1);
 
-            let candidate = RuleScanCandidate {
+            all_candidates.push(RuleScanCandidate {
                 path,
                 size_bytes: measured.size,
                 is_dir,
-                rule_id: rule.rule.id.clone(),
-                rule_name: rule.rule.name.clone(),
-                category: rule.rule.category.clone(),
-                risk: rule.rule.risk.clone(),
-                verified_rebuildable: rule.rule.verified_rebuildable,
-                default_action: rule.disposal.default_action.clone(),
-                protect_subpaths: rule.disposal.protect_subpaths.clone(),
-            };
-            if candidates.len() < MAX_PREVIEW_CANDIDATES {
-                candidates.push(candidate.clone());
-            }
-            all_candidates.push(candidate);
+                ..template.clone()
+            });
         }
-
-        Ok(RuleScanSummary {
-            rule_id: rule.rule.id.clone(),
-            rule_name: rule.rule.name.clone(),
-            category: rule.rule.category.clone(),
-            risk: rule.rule.risk.clone(),
-            verified_rebuildable: rule.rule.verified_rebuildable,
-            default_action: rule.disposal.default_action.clone(),
-            default_selected: rule.rule.default_selected,
+        Ok(summarize(
+            template,
             total_bytes,
             total_items,
-            candidates,
-            is_locked_by_process: false,
-            locking_process_name: None,
-            locking_processes: rule.rule.locking_processes.clone(),
             all_candidates,
-        })
+        ))
     }
 
     /// Paths matched by one target pattern, skipping protected entries. Matched
@@ -512,7 +513,9 @@ impl RuleEngine {
                         if result.is_err() {
                             stop.store(true, Ordering::Relaxed);
                         }
-                        let _ = tx.send((idx, result));
+                        if tx.send((idx, result)).is_err() {
+                            stop.store(true, Ordering::Relaxed);
+                        }
                     });
             });
 

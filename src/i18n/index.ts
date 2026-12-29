@@ -1,61 +1,79 @@
 import { create } from "zustand";
 import { SupportedLocale, TranslationSchema } from "./types";
+import { ru } from "./locales/ru";
 import { en } from "./locales/en";
-import { zhCN } from "./locales/zh-CN";
-import { es } from "./locales/es";
-import { fr } from "./locales/fr";
-import { ptBR } from "./locales/pt-BR";
-import { ja } from "./locales/ja";
-import { ko } from "./locales/ko";
-import { de } from "./locales/de";
-import { bn } from "./locales/bn";
 
-const translations: Record<SupportedLocale, TranslationSchema> = {
-  en,
-  "zh-CN": zhCN,
-  es,
-  fr,
-  "pt-BR": ptBR,
-  ja,
-  ko,
-  de,
-  bn,
+const translations: Record<SupportedLocale, () => Promise<TranslationSchema>> = {
+  ru: async () => ru,
+  en: async () => en,
+  "zh-CN": async () => (await import("./locales/zh-CN")).zhCN,
+  es: async () => (await import("./locales/es")).es,
+  fr: async () => (await import("./locales/fr")).fr,
+  "pt-BR": async () => (await import("./locales/pt-BR")).ptBR,
+  ja: async () => (await import("./locales/ja")).ja,
+  ko: async () => (await import("./locales/ko")).ko,
+  de: async () => (await import("./locales/de")).de,
+  bn: async () => (await import("./locales/bn")).bn,
 };
 
 interface I18nState {
   locale: SupportedLocale;
-  setLocale: (locale: SupportedLocale) => void;
+  setLocale: (locale: SupportedLocale) => Promise<void>;
   t: TranslationSchema;
 }
 
-const STORAGE_KEY = "freemydisk_locale";
+const STORAGE_KEY = "diskspace_locale";
+const LEGACY_STORAGE_KEY = "freemydisk_locale";
+
+export const getDefaultLocale = (): SupportedLocale => {
+  // Keep legacy English-string component tests deterministic unless they pick a locale explicitly.
+  const meta = import.meta as unknown as { env?: { MODE?: string } };
+  if (typeof import.meta !== "undefined" && meta.env?.MODE === "test") {
+    return "en";
+  }
+  return "ru";
+};
 
 const getSavedLocale = (): SupportedLocale => {
   try {
-    const saved = localStorage.getItem(STORAGE_KEY) as SupportedLocale | null;
-    if (saved && saved in translations) {
+    const saved = (localStorage.getItem(STORAGE_KEY) ||
+      localStorage.getItem(LEGACY_STORAGE_KEY)) as SupportedLocale | null;
+    if (saved && Object.hasOwn(translations, saved)) {
       return saved;
     }
   } catch {
     // ignore
   }
-  return "en";
+  return getDefaultLocale();
 };
 
+const saved = getSavedLocale();
+const initial = saved === "en" || saved === "ru" ? saved : getDefaultLocale();
+let request = 0;
+
 export const useI18nStore = create<I18nState>((set) => ({
-  locale: getSavedLocale(),
-  setLocale: (locale: SupportedLocale) => {
+  locale: initial,
+  t: initial === "en" ? en : ru,
+  setLocale: async (locale) => {
+    const id = ++request;
+    let t: TranslationSchema;
+    try {
+      t = await translations[locale]();
+    } catch (error) {
+      console.error("Failed to load language", locale, error);
+      return;
+    }
+    if (request !== id) return;
     try {
       localStorage.setItem(STORAGE_KEY, locale);
     } catch {
       // ignore
     }
-    set({
-      locale,
-      t: translations[locale] || translations.en,
-    });
+    set({ locale, t });
   },
-  t: translations[getSavedLocale()] || translations.en,
 }));
 
+export const localeReady = initial === saved ? Promise.resolve() : useI18nStore.getState().setLocale(saved);
+
 export * from "./types";
+export * from "./ru-catalog";

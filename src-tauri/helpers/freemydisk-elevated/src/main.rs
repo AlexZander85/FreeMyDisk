@@ -5,32 +5,41 @@ use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 
 /// Runs a hidden command and reports whether it exited with success.
-fn cmd_ok(prog: &str, args: &[&str]) -> bool {
-    hidden_cmd(prog)
-        .args(args)
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-}
-
-fn ok_word(ok: bool) -> &'static str {
-    if ok {
-        "ok"
+fn run_step(prog: &str, args: &[&str]) -> io::Result<()> {
+    let output = hidden_cmd(prog).args(args).output()?;
+    if output.status.success() {
+        Ok(())
     } else {
-        "failed"
+        Err(io::Error::other(format!(
+            "{prog} exited with {}",
+            output.status
+        )))
     }
 }
 
-/// Deletes the entries of `dir` (only files when `files_only`). Returns
+fn step_message(step: &io::Result<()>) -> String {
+    match step {
+        Ok(()) => "ok".into(),
+        Err(e) => e.to_string(),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum EntryScope {
+    FilesOnly,
+    All,
+}
+
+/// Deletes the entries of `dir` (only files for `EntryScope::FilesOnly`). Returns
 /// (deleted, failed), or an error when the folder cannot be read.
-fn clear_dir_entries(dir: &std::path::Path, files_only: bool) -> Result<(usize, usize), String> {
+fn clear_dir_entries(dir: &std::path::Path, scope: EntryScope) -> Result<(usize, usize), String> {
     let entries = std::fs::read_dir(dir).map_err(|e| format!("{}: {}", dir.display(), e))?;
     let (mut deleted, mut failed) = (0, 0);
     for entry in entries.flatten() {
         let path = entry.path();
         let removed = if path.is_file() {
             std::fs::remove_file(&path).is_ok()
-        } else if path.is_dir() && !files_only {
+        } else if path.is_dir() && matches!(scope, EntryScope::All) {
             std::fs::remove_dir_all(&path).is_ok()
         } else {
             continue;
@@ -163,17 +172,17 @@ fn handle_request(req: ElevatedRequest) -> ElevatedResponse {
         }
 
         "network_reset" => {
-            let winsock = cmd_ok("netsh", &["winsock", "reset"]);
-            let ip = cmd_ok("netsh", &["int", "ip", "reset"]);
+            let winsock = run_step("netsh", &["winsock", "reset"]);
+            let ip = run_step("netsh", &["int", "ip", "reset"]);
             ElevatedResponse {
-                success: winsock && ip,
-                message: if winsock && ip {
+                success: winsock.is_ok() && ip.is_ok(),
+                message: if winsock.is_ok() && ip.is_ok() {
                     "Winsock catalog and TCP/IP stack reset successfully.".to_string()
                 } else {
                     format!(
                         "Network reset incomplete (winsock: {}, TCP/IP: {}).",
-                        ok_word(winsock),
-                        ok_word(ip)
+                        step_message(&winsock),
+                        step_message(&ip)
                     )
                 },
             }
@@ -186,7 +195,7 @@ fn handle_request(req: ElevatedRequest) -> ElevatedResponse {
                 .and_then(|windir| {
                     clear_dir_entries(
                         &PathBuf::from(windir).join(r"SoftwareDistribution\Download"),
-                        false,
+                        EntryScope::All,
                     )
                 });
             let _ = hidden_cmd("net").args(["start", "wuauserv"]).output();
@@ -194,7 +203,7 @@ fn handle_request(req: ElevatedRequest) -> ElevatedResponse {
         }
 
         "rebuild_search_index" => {
-            let stopped = cmd_ok("net", &["stop", "wsearch"]);
+            let stopped = run_step("net", &["stop", "wsearch"]);
             // Windows 10 keeps the index in Windows.edb, Windows 11 in Windows.db.
             let mut removed = 0;
             let mut failed = Vec::new();
@@ -209,8 +218,8 @@ fn handle_request(req: ElevatedRequest) -> ElevatedResponse {
                     }
                 }
             }
-            let started = cmd_ok("net", &["start", "wsearch"]);
-            let success = stopped && started && removed > 0 && failed.is_empty();
+            let started = run_step("net", &["start", "wsearch"]);
+            let success = stopped.is_ok() && started.is_ok() && removed > 0 && failed.is_empty();
             ElevatedResponse {
                 success,
                 message: if success {
@@ -220,8 +229,8 @@ fn handle_request(req: ElevatedRequest) -> ElevatedResponse {
                 } else {
                     format!(
                         "Search index reset incomplete (service stop: {}, restart: {}). {}",
-                        ok_word(stopped),
-                        ok_word(started),
+                        step_message(&stopped),
+                        step_message(&started),
                         failed.join("; ")
                     )
                 },
@@ -251,25 +260,49 @@ fn handle_request(req: ElevatedRequest) -> ElevatedResponse {
         "clean_windows_temp" => {
             let outcome = std::env::var("WINDIR")
                 .map_err(|e| e.to_string())
-                .and_then(|windir| clear_dir_entries(&PathBuf::from(windir).join("Temp"), false));
+                .and_then(|windir| {
+                    clear_dir_entries(&PathBuf::from(windir).join("Temp"), EntryScope::All)
+                });
             cleanup_response(outcome, "Windows Temp")
         }
 
-        "clean_installer_patch_cache" => {
-            let outcome = std::env::var("WINDIR")
-                .map_err(|e| e.to_string())
-                .and_then(|windir| {
-                    let dir = PathBuf::from(windir).join(r"Installer\$PatchCache$");
-                    if dir.exists() {
-                        clear_dir_entries(&dir, false)
-                    } else {
-                        Ok((0, 0))
-                    }
-                });
-            cleanup_response(outcome, "orphaned patch cache")
-        }
+        "clean_installer_patch_cache" => ElevatedResponse {
+            success: false,
+            message: "Windows Installer patches are required for repair and updates.".into(),
+        },
 
         "dism_component_cleanup" => {
+            #[cfg(target_os = "windows")]
+            {
+                if let Ok(purge) = freemydisk_platform::windows::disk_cleanup::volume_cache_purge(
+                    freemydisk_platform::windows::disk_cleanup::VolumeCacheKind::UpdateCleanup,
+                    &|| false,
+                ) {
+                    use freemydisk_platform::windows::disk_cleanup::VolumeCachePurgeStatus;
+                    match purge.status {
+                        VolumeCachePurgeStatus::Completed | VolumeCachePurgeStatus::Partial
+                            if purge.released_bytes > 0 =>
+                        {
+                            return ElevatedResponse {
+                                success: true,
+                                message: format!(
+                                    "WinSxS Component Store cleaned via Windows Disk Cleanup COM ({} bytes freed).",
+                                    purge.released_bytes
+                                ),
+                            };
+                        }
+                        VolumeCachePurgeStatus::NothingToPurge => {
+                            return ElevatedResponse {
+                                success: true,
+                                message:
+                                    "WinSxS Component Store has no superseded updates to reclaim."
+                                        .to_string(),
+                            };
+                        }
+                        _ => {}
+                    }
+                }
+            }
             let output = hidden_cmd("dism")
                 .args(["/Online", "/Cleanup-Image", "/StartComponentCleanup"])
                 .output();
@@ -286,6 +319,133 @@ fn handle_request(req: ElevatedRequest) -> ElevatedResponse {
                     success: false,
                     message: format!("Failed to run DISM: {}", e),
                 },
+            }
+        }
+
+        "windows_old_cleanup" => {
+            #[cfg(target_os = "windows")]
+            {
+                use freemydisk_platform::windows::disk_cleanup::{
+                    volume_cache_purge, windows_old_present, VolumeCacheKind,
+                    VolumeCachePurgeStatus,
+                };
+                if !windows_old_present() {
+                    return ElevatedResponse {
+                        success: true,
+                        message: "No previous Windows installation (Windows.old) found."
+                            .to_string(),
+                    };
+                }
+                match volume_cache_purge(VolumeCacheKind::PreviousInstallations, &|| false) {
+                    Ok(purge)
+                        if matches!(
+                            purge.status,
+                            VolumeCachePurgeStatus::Completed
+                                | VolumeCachePurgeStatus::Partial
+                                | VolumeCachePurgeStatus::NothingToPurge
+                        ) =>
+                    {
+                        ElevatedResponse {
+                            success: true,
+                            message: format!(
+                                "Previous Windows installation cleanup finished ({} bytes freed).",
+                                purge.released_bytes
+                            ),
+                        }
+                    }
+                    Ok(purge) => ElevatedResponse {
+                        success: false,
+                        message: format!(
+                            "Previous Windows installation COM cleanup finished with status {:?}.",
+                            purge.status
+                        ),
+                    },
+                    Err(e) => ElevatedResponse {
+                        success: false,
+                        message: format!("Previous Windows installation cleanup failed: {}", e),
+                    },
+                }
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                ElevatedResponse {
+                    success: false,
+                    message: "Windows.old cleanup is only supported on Windows.".to_string(),
+                }
+            }
+        }
+
+        "create_restore_point" => {
+            #[cfg(target_os = "windows")]
+            {
+                use freemydisk_platform::windows::disk_cleanup::{
+                    create_restore_point, RestorePointOutcome,
+                };
+                let desc = if req.payload.trim().is_empty() {
+                    "DiskSpace before system cleanup"
+                } else {
+                    req.payload.trim()
+                };
+                match create_restore_point(desc) {
+                    Ok(RestorePointOutcome::Created) => ElevatedResponse {
+                        success: true,
+                        message: "Windows System Restore point created successfully.".to_string(),
+                    },
+                    Ok(RestorePointOutcome::NotCreated) => ElevatedResponse {
+                        success: true,
+                        message: "Restore point skipped by Windows (System Restore may be off or a point was already created in the last 24 hours)."
+                            .to_string(),
+                    },
+                    Err(e) => ElevatedResponse {
+                        success: false,
+                        message: format!("Failed to create restore point: {}", e),
+                    },
+                }
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                ElevatedResponse {
+                    success: false,
+                    message: "Restore points are only supported on Windows.".to_string(),
+                }
+            }
+        }
+
+        "driver_store_prune" => {
+            // Payload: comma-separated list of validated `oemNN.inf` package names.
+            // Never passes `/force` to pnputil so Windows refuses removal of active drivers.
+            let names: Vec<String> = req
+                .payload
+                .split(',')
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| {
+                    s.starts_with("oem")
+                        && s.ends_with(".inf")
+                        && s.len() > 7
+                        && s[3..s.len() - 4].chars().all(|c| c.is_ascii_digit())
+                })
+                .collect();
+            if names.is_empty() {
+                return ElevatedResponse {
+                    success: false,
+                    message: "No valid oemNN.inf driver packages specified.".to_string(),
+                };
+            }
+            let mut removed = 0usize;
+            let mut refused = 0usize;
+            for oem in &names {
+                if run_step("pnputil", &["/delete-driver", oem]).is_ok() {
+                    removed += 1;
+                } else {
+                    refused += 1;
+                }
+            }
+            ElevatedResponse {
+                success: removed > 0 || refused == 0,
+                message: format!(
+                    "Removed {} superseded driver package(s); {} refused or in use.",
+                    removed, refused
+                ),
             }
         }
 
@@ -320,13 +480,13 @@ fn handle_request(req: ElevatedRequest) -> ElevatedResponse {
             let windir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".to_string());
             let spool_printers = PathBuf::from(windir).join(r"System32\spool\PRINTERS");
             let outcome = if spool_printers.exists() {
-                clear_dir_entries(&spool_printers, true)
+                clear_dir_entries(&spool_printers, EntryScope::FilesOnly)
             } else {
                 Ok((0, 0))
             };
-            let started = cmd_ok("net", &["start", "spooler"]);
+            let started = run_step("net", &["start", "spooler"]);
             let mut resp = cleanup_response(outcome, "printer spool");
-            if !started {
+            if started.is_err() {
                 resp.success = false;
                 resp.message
                     .push_str(" The Print Spooler service did not restart.");
@@ -340,18 +500,18 @@ fn handle_request(req: ElevatedRequest) -> ElevatedResponse {
                 .args(["stop", "AudioEndpointBuilder"])
                 .output();
             // Stopping fails when a service is already stopped; only the restart counts.
-            let builder = cmd_ok("net", &["start", "AudioEndpointBuilder"]);
-            let audio = cmd_ok("net", &["start", "audiosrv"]);
+            let builder = run_step("net", &["start", "AudioEndpointBuilder"]);
+            let audio = run_step("net", &["start", "audiosrv"]);
             ElevatedResponse {
-                success: builder && audio,
-                message: if builder && audio {
+                success: builder.is_ok() && audio.is_ok(),
+                message: if builder.is_ok() && audio.is_ok() {
                     "Windows Audio engine and AudioEndpointBuilder restarted successfully."
                         .to_string()
                 } else {
                     format!(
                         "Audio restart incomplete (AudioEndpointBuilder: {}, Windows Audio: {}).",
-                        ok_word(builder),
-                        ok_word(audio)
+                        step_message(&builder),
+                        step_message(&audio)
                     )
                 },
             }
@@ -382,7 +542,7 @@ fn handle_request(req: ElevatedRequest) -> ElevatedResponse {
             struct TogglePayload {
                 #[serde(rename = "entryId", alias = "entry_id")]
                 entry_id: String,
-                enable: bool,
+                enable: freemydisk_platform::SettingState,
             }
 
             match serde_json::from_str::<TogglePayload>(&req.payload) {
@@ -402,7 +562,11 @@ fn handle_request(req: ElevatedRequest) -> ElevatedResponse {
                                 message: format!(
                                     "Startup item '{}' state successfully updated to {}.",
                                     p.entry_id,
-                                    if p.enable { "enabled" } else { "disabled" }
+                                    if p.enable.is_enabled() {
+                                        "enabled"
+                                    } else {
+                                        "disabled"
+                                    }
                                 ),
                             },
                             Err(e) => ElevatedResponse {
@@ -738,7 +902,7 @@ fn is_response_pipe_name(name: &str) -> bool {
 /// Writes the response to the app's pipe. The connection asks for
 /// identification-level impersonation only, so the pipe's owner cannot act
 /// with this process's administrator token.
-fn write_to_pipe(name: &str, data: &[u8]) {
+fn write_to_pipe(name: &str, data: &[u8]) -> io::Result<()> {
     let mut options = std::fs::OpenOptions::new();
     options.write(true);
     #[cfg(target_os = "windows")]
@@ -747,9 +911,7 @@ fn write_to_pipe(name: &str, data: &[u8]) {
         const SECURITY_IDENTIFICATION: u32 = 0x0001_0000;
         options.security_qos_flags(SECURITY_IDENTIFICATION);
     }
-    if let Ok(mut pipe) = options.open(name) {
-        let _ = pipe.write_all(data);
-    }
+    options.open(name)?.write_all(data)
 }
 
 fn decode_hex(hex: &str) -> Result<Vec<u8>, String> {
@@ -809,7 +971,7 @@ fn empty_user_bins(sid: &str) -> (u64, u64) {
     (removed, failed)
 }
 
-fn main() {
+fn main() -> io::Result<()> {
     let args: Vec<String> = std::env::args().collect();
 
     // Arguments:
@@ -837,7 +999,10 @@ fn main() {
 
     if let (Some(hex), Some(pipe_name)) = (request_hex, response_pipe) {
         if !is_response_pipe_name(&pipe_name) {
-            return;
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Invalid response pipe",
+            ));
         }
         let resp = match decode_hex(&hex).and_then(|bytes| {
             serde_json::from_slice::<ElevatedRequest>(&bytes).map_err(|e| e.to_string())
@@ -848,36 +1013,36 @@ fn main() {
                 message: format!("Invalid request: {}", e),
             },
         };
-        write_to_pipe(
-            &pipe_name,
-            serde_json::to_string(&resp).unwrap_or_default().as_bytes(),
-        );
-        return;
+        return write_to_pipe(&pipe_name, &serde_json::to_vec(&resp)?);
     }
 
     // Default: read from stdin, write to stdout
     let mut buffer = String::new();
-    if io::stdin().read_to_string(&mut buffer).is_ok() {
-        if let Ok(req) = serde_json::from_str::<ElevatedRequest>(&buffer) {
-            let resp = handle_request(req);
-            if let Ok(json) = serde_json::to_string(&resp) {
-                let _ = io::stdout().write_all(json.as_bytes());
-            }
-        } else {
-            let resp = ElevatedResponse {
-                success: false,
-                message: "Invalid JSON request payload".to_string(),
-            };
-            if let Ok(json) = serde_json::to_string(&resp) {
-                let _ = io::stdout().write_all(json.as_bytes());
-            }
-        }
-    }
+    io::stdin().read_to_string(&mut buffer)?;
+    let resp = match serde_json::from_str::<ElevatedRequest>(&buffer) {
+        Ok(req) => handle_request(req),
+        Err(_) => ElevatedResponse {
+            success: false,
+            message: "Invalid JSON request payload".to_string(),
+        },
+    };
+    let mut out = io::stdout().lock();
+    out.write_all(&serde_json::to_vec(&resp)?)?;
+    out.flush()
 }
 
 #[cfg(test)]
 mod sid_tests {
     use super::is_valid_user_sid;
+
+    #[test]
+    fn installer_patch_cache_is_never_purged() {
+        let request = super::ElevatedRequest {
+            operation: "clean_installer_patch_cache".into(),
+            payload: String::new(),
+        };
+        assert!(!super::handle_request(request).success);
+    }
 
     #[test]
     fn only_plain_user_sids_are_accepted() {
@@ -897,24 +1062,25 @@ mod stdin_tests {
     use super::{hidden_cmd, run_with_stdin};
 
     #[test]
-    fn script_is_passed_through_stdin() {
+    fn script_is_passed_through_stdin() -> std::io::Result<()> {
         let mut cmd = hidden_cmd("findstr");
         cmd.arg("compact");
-        let out = run_with_stdin(cmd, "select vdisk\r\ncompact vdisk\r\nexit\r\n").unwrap();
+        let out = run_with_stdin(cmd, "select vdisk\r\ncompact vdisk\r\nexit\r\n")?;
         let text = String::from_utf8_lossy(&out.stdout);
         assert!(text.contains("compact vdisk"));
         assert!(!text.contains("select vdisk"));
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod cleanup_outcome_tests {
-    use super::{cleanup_response, clear_dir_entries};
+    use super::{cleanup_response, clear_dir_entries, EntryScope};
 
     #[test]
     fn an_unreadable_folder_is_a_failure() {
         let missing = std::env::temp_dir().join("fmd_no_such_dir_for_test");
-        let resp = cleanup_response(clear_dir_entries(&missing, false), "x");
+        let resp = cleanup_response(clear_dir_entries(&missing, EntryScope::All), "x");
         assert!(!resp.success);
     }
 
@@ -923,8 +1089,11 @@ mod cleanup_outcome_tests {
         let dir = std::env::temp_dir().join(format!("fmd_helper_test_{}", std::process::id()));
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         std::fs::write(dir.join("a"), b"1").unwrap();
-        assert_eq!(clear_dir_entries(&dir, true).unwrap(), (1, 0));
-        assert_eq!(clear_dir_entries(&dir, false).unwrap(), (1, 0));
+        assert_eq!(
+            clear_dir_entries(&dir, EntryScope::FilesOnly).unwrap(),
+            (1, 0)
+        );
+        assert_eq!(clear_dir_entries(&dir, EntryScope::All).unwrap(), (1, 0));
         let _ = std::fs::remove_dir(&dir);
         assert!(!cleanup_response(Ok((0, 3)), "x").success);
         assert!(cleanup_response(Ok((2, 3)), "x").success);

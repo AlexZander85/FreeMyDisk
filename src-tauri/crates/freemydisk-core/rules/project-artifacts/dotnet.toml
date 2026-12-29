@@ -8,6 +8,12 @@ icon = "dotnet"
 marker_extension = "csproj"
 
 [[detection]]
+marker_extension = "fsproj"
+
+[[detection]]
+marker_extension = "vbproj"
+
+[[detection]]
 marker_extension = "sln"
 
 [[detection]]

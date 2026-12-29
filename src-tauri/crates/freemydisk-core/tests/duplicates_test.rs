@@ -645,6 +645,36 @@ fn test_same_file_under_two_paths_is_never_trashed() {
 }
 
 /// Hard links are listed and flagged but never selected, by default or by a heuristic.
+#[cfg(windows)]
+#[test]
+fn windows_hardlinks_and_overlapping_roots_count_one_independent_copy() {
+    let dir = tempdir().unwrap();
+    let nested = dir.path().join("nested");
+    fs::create_dir(&nested).unwrap();
+    let original = dir.path().join("a.bin");
+    let alias = nested.join("alias.bin");
+    let copy = nested.join("copy.bin");
+    fs::write(&original, b"shared").unwrap();
+    fs::hard_link(&original, &alias).unwrap();
+    fs::copy(&original, &copy).unwrap();
+
+    let result = DuplicateDetector::scan_duplicates(
+        &[dir.path().to_path_buf(), nested],
+        1,
+        &freemydisk_platform::get_platform(),
+        &CancellationToken::new(),
+    )
+    .unwrap();
+    assert_eq!(result.total_groups, 1);
+    assert_eq!(result.total_potential_savings, 6);
+    let files = &result.groups[0].files;
+    assert_eq!(files.len(), 3);
+    for file in files {
+        assert_eq!(file.is_hardlink_or_clone, file.path != copy);
+        assert_eq!(file.selected, file.path == copy);
+    }
+}
+
 #[test]
 fn test_hardlinks_are_never_selected() {
     let dir = tempdir().unwrap();
@@ -769,4 +799,52 @@ fn test_trash_duplicate_folders_keeps_a_copy_and_unique_files() {
         folder_entry(&a, true),
     ]));
     assert_eq!((s.successful_items, s.failed_items), (0, 1));
+}
+
+#[test]
+fn package_cleanup_verifies_the_keeper_and_journals_only_the_confirmed_copy() {
+    use freemydisk_core::storage::package_duplicates::{
+        scan_project_package_duplicates_in, PackageDuplicateReport, PackageSelection,
+    };
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let platform = MockHardlinkPlatform::new();
+    let cancel = CancellationToken::new();
+    let journal =
+        freemydisk_core::filesystem::journal::CrashRecoveryJournal::open(&root.join("journal.db"))
+            .unwrap();
+    for name in ["a", "b", "c"] {
+        let project = root.join(name);
+        fs::create_dir_all(project.join("target")).unwrap();
+        fs::write(project.join("Cargo.toml"), "[package]\nname=\"demo\"").unwrap();
+        fs::write(project.join("target/data"), "abc").unwrap();
+    }
+    let mut report = PackageDuplicateReport {
+        project_package_groups: scan_project_package_duplicates_in(
+            &[root.to_owned()],
+            &platform,
+            1,
+            4,
+        ),
+        ..Default::default()
+    };
+    let mut selected = PackageSelection::from_report(&mut report, &platform);
+    assert_eq!(report.eligible_paths.len(), 2);
+    fs::write(root.join("c/target/data"), "xyz").unwrap();
+    let paths = ["a/target", "b/target", "c/target", "pnpm-unrelated"]
+        .map(|s| root.join(s).display().to_string());
+    let result = selected
+        .clean_duplicate_package_paths(&paths, &platform, &journal, root, &cancel)
+        .unwrap();
+    assert_eq!(
+        (
+            result.cleaned_count,
+            result.skipped_count,
+            result.freed_bytes
+        ),
+        (1, 3, 3),
+        "{:?}",
+        result.errors
+    );
+    assert_eq!(journal.list_recent_history(10).unwrap().len(), 1);
 }

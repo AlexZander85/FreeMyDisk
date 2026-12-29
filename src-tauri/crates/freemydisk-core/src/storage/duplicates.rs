@@ -114,13 +114,36 @@ impl DuplicateDetector {
         platform: &dyn PlatformFilesystem,
         cache: Option<&HashCache>,
         cancel: &CancellationToken,
+        on_progress: F,
+    ) -> Result<DuplicateScanResult, CoreError>
+    where
+        F: FnMut(&str, u8, u64, &Path, u64),
+    {
+        Self::scan_with_lazy_cache(roots, min_size, platform, || cache, cancel, on_progress)
+    }
+
+    pub fn scan_with_lazy_cache<'a, F>(
+        roots: &[PathBuf],
+        min_size: u64,
+        platform: &dyn PlatformFilesystem,
+        open_cache: impl FnOnce() -> Option<&'a HashCache>,
+        cancel: &CancellationToken,
         mut on_progress: F,
     ) -> Result<DuplicateScanResult, CoreError>
     where
         F: FnMut(&str, u8, u64, &Path, u64),
     {
-        let _bg_guard = freemydisk_platform::io_priority::BackgroundExecutionGuard::enter();
         let start_time = Instant::now();
+        if cancel.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+        on_progress(
+            "Этап 1/4: Поиск файлов-кандидатов...",
+            1,
+            0,
+            Path::new(""),
+            0,
+        );
 
         // --- Phase 1: Gather and group by file size ---
         // All drives and folders are listed in parallel; system folders and OS files
@@ -133,11 +156,10 @@ impl DuplicateDetector {
         // the same file twice. Each path is kept once, or one file would look like
         // its own duplicate and its only copy could be removed.
         let seen_paths: Mutex<HashSet<String>> = Mutex::new(HashSet::new());
-        let roots: Vec<PathBuf> = roots.iter().filter(|r| r.exists()).cloned().collect();
         let found = run_with_ticks(
             || {
                 discover_files(
-                    &roots,
+                    roots,
                     min_size.max(1),
                     &exclusions,
                     cancel,
@@ -151,18 +173,28 @@ impl DuplicateDetector {
             },
             || {
                 let items = discovery.items_scanned.load(Ordering::Relaxed);
-                let pct = ((items % 29) + 1).min(29) as u8;
+                // Smooth asymptotic ramp 1% -> 28% as files are scanned (never wraps back to 1%)
+                let pct = if items == 0 {
+                    1
+                } else {
+                    (2 + (items / 25_000).min(26)) as u8
+                };
                 let current = discovery.current_path.lock().clone();
+                let bytes = discovery.bytes_found.load(Ordering::Relaxed);
                 on_progress(
-                    "Phase 1/4: Discovering candidate files...",
+                    "Этап 1/4: Поиск файлов-кандидатов...",
                     pct,
                     items,
                     &current,
-                    0,
+                    bytes,
                 );
             },
         );
         found?;
+        drop(seen_paths);
+        if cancel.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
         let items_scanned = discovery.items_scanned.load(Ordering::Relaxed);
 
         // Only files that share their exact size with another file can be
@@ -173,6 +205,15 @@ impl DuplicateDetector {
             .filter(|files| files.len() > 1)
             .flatten()
             .collect();
+
+        let cache = if size_collisions.is_empty() || cancel.is_cancelled() {
+            None
+        } else {
+            open_cache()
+        };
+        if cancel.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
 
         // Hashing reads file data, so it runs on a small dedicated pool: enough
         // parallel reads to keep SSDs and several drives busy without flooding a
@@ -218,7 +259,7 @@ impl DuplicateDetector {
                                     cache_hit_count.fetch_add(1, Ordering::Relaxed);
                                     (hit.sample_hash, Some(hit.full_hash))
                                 }
-                                None => (compute_partial_hash(&f.path, f.size).ok()?, None),
+                                None => (compute_partial_hash(&f.path, f.size, cancel).ok()?, None),
                             };
                             Some(Candidate {
                                 modified_at: f.modified_nanos / 1_000_000_000,
@@ -237,7 +278,7 @@ impl DuplicateDetector {
                 let pct = 30 + ((done * 30) / total_cands.max(1)).min(30) as u8;
                 let path = current.lock().clone();
                 on_progress(
-                    "Phase 2/4: Computing fast sample hashes...",
+                    "Этап 2/4: Быстрое выборочное хэширование...",
                     pct,
                     items_scanned,
                     &path,
@@ -261,7 +302,7 @@ impl DuplicateDetector {
                 pool.install(|| {
                     to_hash
                         .into_par_iter()
-                        .filter_map(|cand| {
+                        .filter_map(|mut cand| {
                             if cancel.is_cancelled() {
                                 return None;
                             }
@@ -269,10 +310,10 @@ impl DuplicateDetector {
                             if let Some(mut c) = current.try_lock() {
                                 c.clone_from(&cand.path);
                             }
-                            let full_hash = match cand.cached_full_hash.clone() {
+                            let full_hash = match cand.cached_full_hash.take() {
                                 Some(fh) => fh,
                                 None => {
-                                    let fh = compute_full_hash(&cand.path).ok()?;
+                                    let fh = compute_full_hash(&cand.path, cancel).ok()?;
                                     if let Some(c) = cache {
                                         c.store(
                                             &cand.path,
@@ -295,7 +336,7 @@ impl DuplicateDetector {
                 let pct = 60 + ((done * 30) / total_partial_cands.max(1)).min(30) as u8;
                 let path = current.lock().clone();
                 on_progress(
-                    "Phase 3/4: Computing streaming BLAKE3 hashes...",
+                    "Этап 3/4: Потоковый расчёт BLAKE3-хэшей...",
                     pct,
                     items_scanned,
                     &path,
@@ -314,9 +355,9 @@ impl DuplicateDetector {
         let full_hash_groups: Vec<HashGroup> = pool.install(|| {
             group_by_key(hashed, |(c, h)| (c.size, h.clone()))
                 .into_par_iter()
-                .map(|members| {
+                .map(|mut members| {
                     let size = members[0].0.size;
-                    let hash = members[0].1.clone();
+                    let hash = std::mem::take(&mut members[0].1);
                     let mut with_identity: Vec<(Candidate, FileIdentity)> = members
                         .into_iter()
                         .map(|(cand, _)| {
@@ -353,11 +394,15 @@ impl DuplicateDetector {
         });
 
         // Build final DuplicateGroup list
+        let _bg_guard = freemydisk_platform::io_priority::BackgroundExecutionGuard::enter();
         let mut groups = Vec::new();
         let mut total_duplicate_files = 0usize;
         let mut total_potential_savings = 0u64;
 
         for (size, hash, candidates) in full_hash_groups {
+            if cancel.is_cancelled() {
+                return Err(CoreError::Cancelled);
+            }
             if candidates.len() < 2 {
                 continue;
             }
@@ -415,7 +460,7 @@ impl DuplicateDetector {
 
         // --- Phase 5: Folder Aggregation ---
         on_progress(
-            "Phase 4/4: Aggregating folder clusters...",
+            "Этап 4/4: Группировка дубликатов по папкам...",
             95,
             items_scanned,
             Path::new(""),
@@ -427,7 +472,7 @@ impl DuplicateDetector {
         let scan_duration_ms = start_time.elapsed().as_millis() as u64;
 
         on_progress(
-            "Duplicate scan complete",
+            "Поиск дубликатов завершён",
             100,
             items_scanned,
             Path::new(""),
@@ -537,7 +582,10 @@ impl DuplicateDetector {
             }
 
             let keeper = group.files.iter().find(|f| !f.selected && f.path.is_file());
-            let keeper_hash = keeper.and_then(|k| compute_full_hash(&k.path).ok());
+            let keeper_hash = keeper.and_then(|k| compute_full_hash(&k.path, cancel).ok());
+            if cancel.is_cancelled() {
+                return Err(CoreError::Cancelled);
+            }
             let Some(keeper_hash) = keeper_hash else {
                 for file in &selected {
                     rejected.push(reject(&file.path, "At least one copy must be kept"));
@@ -572,7 +620,7 @@ impl DuplicateDetector {
                     rejected.push(reject(&file.path, "Same file as the copy that is kept"));
                     continue;
                 }
-                match compute_full_hash(&file.path) {
+                match compute_full_hash(&file.path, cancel) {
                     Ok(hash) if hash == keeper_hash => {
                         let size = file
                             .path
@@ -593,6 +641,7 @@ impl DuplicateDetector {
                         });
                     }
                     Ok(_) => rejected.push(reject(&file.path, "File changed since the scan")),
+                    Err(CoreError::Cancelled) => return Err(CoreError::Cancelled),
                     Err(_) => rejected.push(reject(&file.path, "File could not be read")),
                 }
             }
@@ -735,7 +784,7 @@ fn folder_fingerprint(
             .replace('/', "\\")
             .to_lowercase();
         let size = entry.metadata().map_err(|e| e.to_string())?.len();
-        let hash = compute_full_hash(entry.path())
+        let hash = compute_full_hash(entry.path(), cancel)
             .map_err(|e| format!("File could not be read: {}", e))?;
         out.insert(rel, (size, hash));
     }
@@ -800,18 +849,25 @@ const SAMPLE_CHUNK: u64 = 16 * 1024;
 /// Hashes three samples of the file (start, middle and end) together with its
 /// size. Files up to four samples long are hashed whole. Two files with different
 /// samples cannot be equal, so only files whose samples collide are read in full.
-fn compute_partial_hash(path: &Path, size: u64) -> Result<String, std::io::Error> {
+fn compute_partial_hash(
+    path: &Path,
+    size: u64,
+    cancel: &CancellationToken,
+) -> Result<String, CoreError> {
     let mut file = File::open(crate::shared::paths::to_extended_path(path))?;
     let mut hasher = blake3::Hasher::new();
     hasher.update(&size.to_le_bytes());
 
     if size <= SAMPLE_CHUNK * 4 {
         let mut buf = Vec::with_capacity(size as usize);
-        file.read_to_end(&mut buf)?;
+        file.take(size).read_to_end(&mut buf)?;
         hasher.update(&buf);
     } else {
         let mut chunk = vec![0u8; SAMPLE_CHUNK as usize];
         for offset in [0, size / 2 - SAMPLE_CHUNK / 2, size - SAMPLE_CHUNK] {
+            if cancel.is_cancelled() {
+                return Err(CoreError::Cancelled);
+            }
             file.seek(SeekFrom::Start(offset))?;
             file.read_exact(&mut chunk)?;
             hasher.update(&chunk);
@@ -828,9 +884,80 @@ fn compute_partial_hash(path: &Path, size: u64) -> Result<String, std::io::Error
 /// Streams the file through BLAKE3 with buffered reads. Memory-mapping is avoided:
 /// if another process truncates a mapped file, Windows raises an in-page error
 /// that would crash the app.
-fn compute_full_hash(path: &Path) -> Result<String, std::io::Error> {
+fn compute_full_hash(path: &Path, cancel: &CancellationToken) -> Result<String, CoreError> {
     let file = File::open(crate::shared::paths::to_extended_path(path))?;
+    hash_stream(file, cancel)
+}
+
+fn hash_stream(mut input: impl Read, cancel: &CancellationToken) -> Result<String, CoreError> {
     let mut hasher = blake3::Hasher::new();
-    hasher.update_reader(std::io::BufReader::with_capacity(1 << 20, file))?;
-    Ok(hasher.finalize().to_hex().to_string())
+    let mut buffer = vec![0; 1 << 20];
+    while !cancel.is_cancelled() {
+        match input.read(&mut buffer) {
+            Ok(0) => return Ok(hasher.finalize().to_hex().to_string()),
+            Ok(n) => hasher.update(&buffer[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        };
+    }
+    Err(CoreError::Cancelled)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cache_is_not_opened_on_cancellation_or_without_size_collisions() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("one"), [1]).unwrap();
+        let token = CancellationToken::new();
+        let run = |stop| {
+            DuplicateDetector::scan_with_lazy_cache(
+                &[dir.path().to_owned()],
+                1,
+                &freemydisk_platform::get_platform(),
+                || panic!("unexpected cache open"),
+                &token,
+                |_, _, _, _, _| {
+                    if stop {
+                        token.cancel()
+                    }
+                },
+            )
+        };
+        assert_eq!(run(false).unwrap().total_groups, 0);
+        std::fs::write(dir.path().join("two"), [1]).unwrap();
+        assert!(matches!(run(true), Err(CoreError::Cancelled)));
+    }
+
+    #[test]
+    fn cancelled_hash_stops_before_the_next_read() {
+        struct CancelOnRead<'a>(&'a CancellationToken);
+        impl Read for CancelOnRead<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                assert!(!self.0.is_cancelled());
+                self.0.cancel();
+                Ok(buf.len())
+            }
+        }
+        let cancel = CancellationToken::new();
+        assert!(matches!(
+            hash_stream(CancelOnRead(&cancel), &cancel),
+            Err(CoreError::Cancelled)
+        ));
+    }
+
+    #[test]
+    fn full_hash_matches_blake3_across_buffer_boundary() -> Result<(), CoreError> {
+        let data = vec![17; (1 << 20) + 1];
+        for size in [0, 1, 1 << 20, data.len()] {
+            let bytes = &data[..size];
+            assert_eq!(
+                hash_stream(bytes, &CancellationToken::new())?,
+                blake3::hash(bytes).to_hex().to_string()
+            );
+        }
+        Ok(())
+    }
 }

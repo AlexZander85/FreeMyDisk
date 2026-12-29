@@ -23,7 +23,7 @@ impl ApplicationIconService {
 
         // 1. Check in-memory cache first
         {
-            let mut guard = ICON_CACHE.lock().unwrap();
+            let mut guard = ICON_CACHE.lock().unwrap_or_else(|e| e.into_inner());
             let cache = guard.get_or_insert_with(HashMap::new);
 
             for path in paths.into_iter().take(Self::MAX_BATCH_SIZE) {
@@ -47,7 +47,7 @@ impl ApplicationIconService {
 
         // 3. Update cache with newly extracted icons
         {
-            let mut guard = ICON_CACHE.lock().unwrap();
+            let mut guard = ICON_CACHE.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(cache) = guard.as_mut() {
                 for icon in &extracted {
                     cache.insert(icon.path.clone(), icon.data_url.clone());
@@ -203,6 +203,7 @@ fn extract_win32_icon_bmp(path: &str) -> Option<Vec<u8>> {
         .chain(std::iter::once(0))
         .collect();
 
+    // SAFETY: SHFILEINFOW is zero-valid. The path is terminated and cbFileInfo matches the writable output.
     let mut shfi: SHFILEINFOW = unsafe { std::mem::zeroed() };
     let res = unsafe {
         SHGetFileInfoW(
@@ -219,13 +220,16 @@ fn extract_win32_icon_bmp(path: &str) -> Option<Vec<u8>> {
     }
 
     let hicon: HICON = shfi.hIcon;
+    // SAFETY: ICONINFO accepts zero initialization and hicon is owned after a successful SHGetFileInfoW.
     let mut icon_info: ICONINFO = unsafe { std::mem::zeroed() };
     let ok = unsafe { GetIconInfo(hicon, &mut icon_info) };
     if ok == 0 {
+        // SAFETY: No bitmap handles were acquired and this branch releases the owned icon once.
         unsafe { DestroyIcon(hicon) };
         return None;
     }
 
+    // SAFETY: BITMAP is zero-valid and GetObjectW receives its exact byte size and a writable pointer.
     let mut bmp: BITMAP = unsafe { std::mem::zeroed() };
     let get_obj_ok = unsafe {
         GetObjectW(
@@ -235,7 +239,9 @@ fn extract_win32_icon_bmp(path: &str) -> Option<Vec<u8>> {
         )
     };
 
-    if get_obj_ok == 0 || bmp.bmWidth <= 0 || bmp.bmHeight <= 0 {
+    if get_obj_ok == 0 || !(1..=4096).contains(&bmp.bmWidth) || !(1..=4096).contains(&bmp.bmHeight)
+    {
+        // SAFETY: Only handles returned by the successful icon queries are released on this exit.
         unsafe {
             if icon_info.hbmColor != 0 as _ {
                 DeleteObject(icon_info.hbmColor as _);
@@ -250,19 +256,22 @@ fn extract_win32_icon_bmp(path: &str) -> Option<Vec<u8>> {
 
     let width = bmp.bmWidth;
     let height = bmp.bmHeight;
-    let mut bih: BITMAPINFOHEADER = unsafe { std::mem::zeroed() };
-    bih.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-    bih.biWidth = width;
-    bih.biHeight = height; // bottom-up for standard BMP
-    bih.biPlanes = 1;
-    bih.biBitCount = 32;
-    bih.biCompression = BI_RGB;
+    // SAFETY: BITMAPINFO is zero-valid. A 32-bit BI_RGB image uses no palette.
+    let mut bih: BITMAPINFO = unsafe { std::mem::zeroed() };
+    bih.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+    bih.bmiHeader.biWidth = width;
+    bih.bmiHeader.biHeight = height; // bottom-up for standard BMP
+    bih.bmiHeader.biPlanes = 1;
+    bih.bmiHeader.biBitCount = 32;
+    bih.bmiHeader.biCompression = BI_RGB;
 
     let pixel_count = (width * height) as usize;
     let mut pixels = vec![0u8; pixel_count * 4];
 
+    // SAFETY: A null source requests a memory DC compatible with the screen.
     let hdc: HDC = unsafe { CreateCompatibleDC(0 as _) };
     if hdc == 0 as _ {
+        // SAFETY: The icon and non-null bitmaps are still owned here, and DC creation failed.
         unsafe {
             if icon_info.hbmColor != 0 as _ {
                 DeleteObject(icon_info.hbmColor as _);
@@ -275,6 +284,7 @@ fn extract_win32_icon_bmp(path: &str) -> Option<Vec<u8>> {
         return None;
     }
 
+    // SAFETY: The checked 32-bit dimensions fit pixels, the DC is live and the bitmap is not selected.
     let lines = unsafe {
         GetDIBits(
             hdc,
@@ -282,7 +292,7 @@ fn extract_win32_icon_bmp(path: &str) -> Option<Vec<u8>> {
             0,
             height as u32,
             pixels.as_mut_ptr() as *mut _,
-            &mut bih as *mut _ as *mut BITMAPINFO,
+            &mut bih,
             DIB_RGB_COLORS,
         )
     };
@@ -290,15 +300,17 @@ fn extract_win32_icon_bmp(path: &str) -> Option<Vec<u8>> {
     // If all pixels have 0 alpha (common in 24-bit color icons), populate alpha from hbmMask
     let has_alpha = pixels.chunks_exact(4).any(|p| p[3] != 0);
     if !has_alpha && icon_info.hbmMask != 0 as _ {
-        let mut mask_bih: BITMAPINFOHEADER = unsafe { std::mem::zeroed() };
-        mask_bih.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-        mask_bih.biWidth = width;
-        mask_bih.biHeight = height;
-        mask_bih.biPlanes = 1;
-        mask_bih.biBitCount = 32;
-        mask_bih.biCompression = BI_RGB;
+        // SAFETY: The mask uses a zero-valid BITMAPINFO with no palette for its 32-bit output.
+        let mut mask_bih: BITMAPINFO = unsafe { std::mem::zeroed() };
+        mask_bih.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+        mask_bih.bmiHeader.biWidth = width;
+        mask_bih.bmiHeader.biHeight = height;
+        mask_bih.bmiHeader.biPlanes = 1;
+        mask_bih.bmiHeader.biBitCount = 32;
+        mask_bih.bmiHeader.biCompression = BI_RGB;
 
         let mut mask_pixels = vec![0u8; pixel_count * 4];
+        // SAFETY: The mask is live and mask_pixels holds height rows of width BGRA pixels.
         let mask_lines = unsafe {
             GetDIBits(
                 hdc,
@@ -306,7 +318,7 @@ fn extract_win32_icon_bmp(path: &str) -> Option<Vec<u8>> {
                 0,
                 height as u32,
                 mask_pixels.as_mut_ptr() as *mut _,
-                &mut mask_bih as *mut _ as *mut BITMAPINFO,
+                &mut mask_bih,
                 DIB_RGB_COLORS,
             )
         };
@@ -323,6 +335,7 @@ fn extract_win32_icon_bmp(path: &str) -> Option<Vec<u8>> {
         }
     }
 
+    // SAFETY: GDI calls are finished. This releases each owned DC, bitmap and icon once.
     unsafe {
         DeleteDC(hdc);
         if icon_info.hbmColor != 0 as _ {

@@ -5,7 +5,7 @@ use freemydisk_core::cleanup::cleaners::{
 };
 use freemydisk_core::cleanup::disposal::{DisposalEngine, DisposalItemResult, DisposalSummary};
 use freemydisk_core::cleanup::plan::CleanupPlan;
-use freemydisk_core::cleanup::rule_engine::{RuleEngine, RuleScanSummary};
+use freemydisk_core::cleanup::rule_engine::{RuleEngine, RuleScanCandidate, RuleScanSummary};
 use freemydisk_core::filesystem::journal::{CrashRecoveryJournal, JournalRecord};
 use freemydisk_core::optimization::{OptimizationOverview, OptimizationService};
 use freemydisk_core::privacy::{PrivacyScanResult, PrivacyService};
@@ -17,6 +17,7 @@ use freemydisk_core::storage::duplicates::{
 };
 use freemydisk_core::storage::heavy_folders::{HeavyFoldersScanResult, HeavyFoldersScanner};
 use freemydisk_core::storage::large_files::{LargeFilesScanResult, LargeFilesScanner};
+use freemydisk_core::storage::profile_audit::decision;
 use freemydisk_core::system_maintenance::{MaintenanceResult, MaintenanceService, MaintenanceTask};
 use freemydisk_platform::{
     get_platform, PlatformApplications, PlatformFilesystem, PlatformRebootQueue, StorageVolumeInfo,
@@ -32,82 +33,111 @@ mod state;
 use services::application_icon::{ApplicationIcon, ApplicationIconService};
 use state::{JournalState, OperationGuard, OperationRegistry, RuleScanCache, PANIC_JOURNAL};
 
-/// Trims the physical memory working set for both FreeMyDisk and any child processes
-/// (such as WebView2 renderer/GPU processes), purging inactive pages back to Windows.
-#[cfg(target_os = "windows")]
-pub fn trim_process_working_set() {
-    use std::collections::HashSet;
-    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
-    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
-        TH32CS_SNAPPROCESS,
-    };
-    use windows_sys::Win32::System::ProcessStatus::K32EmptyWorkingSet;
-    use windows_sys::Win32::System::Threading::{
-        GetCurrentProcess, OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_SET_QUOTA,
-    };
-
-    unsafe {
-        // 1. Trim host process working set
-        let current_handle = GetCurrentProcess();
-        K32EmptyWorkingSet(current_handle);
-
-        // 2. Identify all descendant processes (WebView2 browser, renderers, GPU, etc.)
-        let current_pid = std::process::id();
-        let mut app_pids = HashSet::new();
-        app_pids.insert(current_pid);
-
-        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        if snapshot != INVALID_HANDLE_VALUE {
-            let mut entries = Vec::new();
-            let mut entry: PROCESSENTRY32W = std::mem::zeroed();
-            entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
-
-            if Process32FirstW(snapshot, &mut entry) != 0 {
-                loop {
-                    entries.push((entry.th32ProcessID, entry.th32ParentProcessID));
-                    if Process32NextW(snapshot, &mut entry) == 0 {
-                        break;
-                    }
-                }
-            }
-            CloseHandle(snapshot);
-
-            // Expand descendant PIDs (up to 3 levels)
-            for _ in 0..3 {
-                let mut added = false;
-                for (pid, parent_pid) in &entries {
-                    if app_pids.contains(parent_pid) && !app_pids.contains(pid) {
-                        app_pids.insert(*pid);
-                        added = true;
-                    }
-                }
-                if !added {
-                    break;
-                }
-            }
-
-            // Trim working set for all child processes
-            for pid in app_pids {
-                if pid != current_pid {
-                    let child_h =
-                        OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_SET_QUOTA, 0, pid);
-                    if !child_h.is_null() && child_h != INVALID_HANDLE_VALUE {
-                        K32EmptyWorkingSet(child_h);
-                        CloseHandle(child_h);
-                    }
-                }
-            }
-        }
-    }
-}
-
-#[cfg(not(target_os = "windows"))]
-pub fn trim_process_working_set() {}
+mod runtime;
+pub use runtime::trim_process_working_set;
 
 #[tauri::command]
 fn trim_process_memory() {
     trim_process_working_set();
+}
+
+#[derive(Default)]
+struct PendingAnalyzePath(Mutex<Option<String>>);
+
+#[tauri::command]
+fn take_pending_analyze_path_cmd(state: State<'_, PendingAnalyzePath>) -> Option<String> {
+    state.0.lock().ok().and_then(|mut slot| slot.take())
+}
+
+#[tauri::command]
+async fn list_space_snapshots_cmd(
+    root: Option<String>,
+) -> Vec<freemydisk_core::storage::space_changes::SpaceSnapshotSummary> {
+    tauri::async_runtime::spawn_blocking(move || {
+        freemydisk_core::storage::space_changes::list_snapshots(root.as_deref())
+    })
+    .await
+    .unwrap_or_default()
+}
+
+#[tauri::command]
+#[allow(
+    non_snake_case,
+    reason = "Keep camelCase IPC aliases alongside snake_case arguments"
+)]
+async fn compare_space_snapshots_cmd(
+    before_id: Option<String>,
+    beforeId: Option<String>,
+    after_id: Option<String>,
+    afterId: Option<String>,
+) -> Result<freemydisk_core::storage::space_changes::SpaceDiffResult, String> {
+    let b = before_id.or(beforeId).unwrap_or_default();
+    let a = after_id.or(afterId).unwrap_or_default();
+    tauri::async_runtime::spawn_blocking(move || {
+        freemydisk_core::storage::space_changes::compare_snapshots(&b, &a)
+    })
+    .await
+    .map_err(ipc_error)?
+}
+
+#[tauri::command]
+async fn delete_space_snapshot_cmd(id: String) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        freemydisk_core::storage::space_changes::delete_snapshot(&id)
+    })
+    .await
+    .map_err(ipc_error)?
+}
+
+#[tauri::command]
+async fn get_system_tweaks_overview_cmd() -> freemydisk_core::optimization::SystemTweaksOverview {
+    tauri::async_runtime::spawn_blocking(freemydisk_core::optimization::get_system_tweaks_overview)
+        .await
+        .unwrap_or_else(|_| freemydisk_core::optimization::get_system_tweaks_overview())
+}
+
+#[tauri::command]
+async fn set_system_tweak_cmd(
+    id: String,
+    enable: freemydisk_platform::SettingState,
+) -> freemydisk_core::optimization::SystemTweakActionResult {
+    tauri::async_runtime::spawn_blocking(move || {
+        freemydisk_core::optimization::set_system_tweak(&id, enable)
+    })
+    .await
+    .unwrap_or_else(|e| freemydisk_core::optimization::SystemTweakActionResult {
+        id: String::new(),
+        success: false,
+        applied: false,
+        message: format!("Worker error: {e}"),
+        requires_explorer_restart: false,
+    })
+}
+
+#[tauri::command]
+async fn undo_all_system_tweaks_cmd() -> Result<usize, String> {
+    tauri::async_runtime::spawn_blocking(freemydisk_core::optimization::undo_all_system_tweaks)
+        .await
+        .map_err(ipc_error)?
+}
+
+#[tauri::command]
+async fn get_explorer_menu_status_cmd() -> freemydisk_core::optimization::ExplorerMenuStatus {
+    tauri::async_runtime::spawn_blocking(freemydisk_core::optimization::get_explorer_menu_status)
+        .await
+        .unwrap_or_else(|_| freemydisk_core::optimization::get_explorer_menu_status())
+}
+
+#[tauri::command]
+async fn set_explorer_menu_enabled_cmd(
+    enabled: bool,
+    title: Option<String>,
+) -> Result<freemydisk_core::optimization::ExplorerMenuStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        freemydisk_core::optimization::set_explorer_menu_enabled(enabled, title.as_deref())
+    })
+    .await
+    .map_err(ipc_error)?
 }
 
 #[tauri::command]
@@ -116,7 +146,10 @@ fn get_virtualization_overview() -> freemydisk_core::virtualization::Virtualizat
 }
 
 #[tauri::command]
-#[allow(non_snake_case)]
+#[allow(
+    non_snake_case,
+    reason = "Keep camelCase IPC aliases alongside snake_case arguments"
+)]
 async fn compact_wsl_distribution(
     distro_name: Option<String>,
     distroName: Option<String>,
@@ -141,6 +174,390 @@ async fn compact_wsl_distribution(
     })
     .await
     .map_err(ipc_error)?
+}
+
+#[tauri::command]
+#[allow(
+    non_snake_case,
+    reason = "Keep camelCase IPC aliases alongside snake_case arguments"
+)]
+async fn move_wsl_distribution(
+    distro_name: Option<String>,
+    distroName: Option<String>,
+    dest_dir: Option<String>,
+    destDir: Option<String>,
+    confirm_shutdown: Option<bool>,
+    confirmShutdown: Option<bool>,
+) -> Result<freemydisk_core::virtualization::wsl::WslMoveResult, String> {
+    let name = distro_name.or(distroName).unwrap_or_default();
+    let dest = dest_dir.or(destDir).unwrap_or_default();
+    if !confirm_shutdown.or(confirmShutdown).unwrap_or(false) {
+        return Err(
+            "Moving WSL shuts down all distributions. Confirm the shutdown before moving."
+                .to_string(),
+        );
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        freemydisk_core::virtualization::WslManager::move_distribution(name.trim(), dest.trim())
+            .map_err(ipc_error)
+    })
+    .await
+    .map_err(ipc_error)?
+}
+
+#[tauri::command]
+async fn scan_relocatable_caches() -> freemydisk_core::optimization::CacheRelocationOverview {
+    tauri::async_runtime::spawn_blocking(freemydisk_core::optimization::scan_relocatable_caches)
+        .await
+        .unwrap_or(freemydisk_core::optimization::CacheRelocationOverview {
+            caches: Vec::new(),
+            target_drives: Vec::new(),
+            total_on_system_drive_bytes: 0,
+        })
+}
+
+#[tauri::command]
+#[allow(
+    non_snake_case,
+    reason = "Keep camelCase IPC aliases alongside snake_case arguments"
+)]
+async fn relocate_cache_to_drive(
+    source_path: Option<String>,
+    sourcePath: Option<String>,
+    target_drive: Option<String>,
+    targetDrive: Option<String>,
+) -> Result<freemydisk_core::optimization::RelocateResult, String> {
+    let src = source_path.or(sourcePath).unwrap_or_default();
+    let dst = target_drive.or(targetDrive).unwrap_or_default();
+    if src.trim().is_empty() || dst.trim().is_empty() {
+        return Err("Source path and target drive are required.".to_string());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        freemydisk_core::optimization::relocate_cache_to_drive(
+            std::path::Path::new(src.trim()),
+            std::path::Path::new(dst.trim()),
+        )
+    })
+    .await
+    .map_err(ipc_error)?
+}
+
+#[tauri::command]
+async fn list_dev_orphans_cmd() -> Vec<freemydisk_core::optimization::DevOrphanProcess> {
+    tauri::async_runtime::spawn_blocking(freemydisk_core::optimization::list_dev_orphans)
+        .await
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+#[allow(
+    non_snake_case,
+    reason = "Keep camelCase IPC aliases alongside snake_case arguments"
+)]
+async fn list_tcp_dev_ports_cmd(
+    include_all: Option<bool>,
+    includeAll: Option<bool>,
+) -> Vec<freemydisk_core::optimization::TcpPortEntry> {
+    use freemydisk_core::optimization::dev_runtime::PortScope;
+    let scope = if include_all.or(includeAll).unwrap_or(false) {
+        PortScope::AllListening
+    } else {
+        PortScope::Common
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        freemydisk_core::optimization::list_tcp_dev_ports(scope)
+    })
+    .await
+    .unwrap_or_default()
+}
+
+#[tauri::command]
+async fn terminate_dev_pids_cmd(
+    pids: Vec<u32>,
+    starts: std::collections::HashMap<u32, String>,
+) -> freemydisk_core::optimization::TerminateResult {
+    tauri::async_runtime::spawn_blocking(move || {
+        freemydisk_core::optimization::dev_runtime::terminate_selected(&pids, &starts)
+    })
+    .await
+    .unwrap_or(freemydisk_core::optimization::TerminateResult {
+        terminated: Vec::new(),
+        refused: vec!["Worker task failed".into()],
+    })
+}
+
+#[tauri::command]
+async fn list_windows_services_cmd() -> Vec<freemydisk_core::optimization::WindowsServiceItem> {
+    tauri::async_runtime::spawn_blocking(freemydisk_core::optimization::list_windows_services)
+        .await
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+async fn act_windows_service_cmd(
+    name: String,
+    action: String,
+) -> Result<freemydisk_core::optimization::WindowsServiceItem, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        freemydisk_core::optimization::act_windows_service(&name, &action)
+    })
+    .await
+    .map_err(ipc_error)?
+}
+
+#[tauri::command]
+async fn read_memory_pressure_cmd() -> freemydisk_core::optimization::MemoryPressureSnapshot {
+    tauri::async_runtime::spawn_blocking(freemydisk_core::optimization::read_memory_pressure)
+        .await
+        .unwrap_or_else(|_| freemydisk_core::optimization::read_memory_pressure())
+}
+
+#[tauri::command]
+#[allow(
+    non_snake_case,
+    reason = "Keep camelCase IPC aliases alongside snake_case arguments"
+)]
+async fn release_ram_working_sets_cmd(
+    skip_foreground: Option<bool>,
+    skipForeground: Option<bool>,
+) -> Result<freemydisk_core::optimization::RamReleaseResult, String> {
+    use freemydisk_core::optimization::responsiveness::ForegroundPolicy;
+    let policy = if skip_foreground.or(skipForeground).unwrap_or(true) {
+        ForegroundPolicy::Protect
+    } else {
+        ForegroundPolicy::Include
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        freemydisk_core::optimization::release_ram_working_sets(policy)
+    })
+    .await
+    .map_err(ipc_error)?
+}
+
+#[tauri::command]
+async fn reclaim_wsl_page_cache_cmd() -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(freemydisk_core::optimization::reclaim_wsl_page_cache)
+        .await
+        .map_err(ipc_error)?
+}
+
+#[tauri::command]
+async fn get_responsiveness_overview_cmd() -> freemydisk_core::optimization::ResponsivenessOverview
+{
+    tauri::async_runtime::spawn_blocking(freemydisk_core::optimization::get_responsiveness_overview)
+        .await
+        .unwrap_or_else(|_| freemydisk_core::optimization::get_responsiveness_overview())
+}
+
+#[tauri::command]
+async fn apply_responsiveness_tweak_cmd(
+    id: String,
+) -> freemydisk_core::optimization::TuneActionResult {
+    tauri::async_runtime::spawn_blocking(move || {
+        freemydisk_core::optimization::apply_responsiveness_tweak(&id)
+    })
+    .await
+    .unwrap_or_else(|e| freemydisk_core::optimization::TuneActionResult {
+        id: String::new(),
+        ok: false,
+        message: e.to_string(),
+        entry_id: None,
+    })
+}
+
+#[tauri::command]
+#[allow(
+    non_snake_case,
+    reason = "Keep camelCase IPC aliases alongside snake_case arguments"
+)]
+async fn undo_responsiveness_entry_cmd(
+    entry_id: Option<String>,
+    entryId: Option<String>,
+) -> Result<freemydisk_core::optimization::TuneActionResult, String> {
+    let eid = entry_id.or(entryId).unwrap_or_default();
+    tauri::async_runtime::spawn_blocking(move || {
+        freemydisk_core::optimization::undo_responsiveness_entry(&eid)
+    })
+    .await
+    .map_err(ipc_error)?
+}
+
+#[tauri::command]
+async fn get_boot_optimizer_overview_cmd() -> freemydisk_core::startup::BootOptimizerOverview {
+    tauri::async_runtime::spawn_blocking(freemydisk_core::startup::get_boot_optimizer_overview)
+        .await
+        .unwrap_or_else(|_| freemydisk_core::startup::get_boot_optimizer_overview())
+}
+
+#[tauri::command]
+#[allow(
+    non_snake_case,
+    reason = "Keep camelCase IPC aliases alongside snake_case arguments"
+)]
+async fn delay_startup_item_cmd(
+    item_id: Option<String>,
+    itemId: Option<String>,
+    delay_secs: Option<u32>,
+    delaySecs: Option<u32>,
+) -> Result<String, String> {
+    let id = item_id.or(itemId).unwrap_or_default();
+    let secs = delay_secs.or(delaySecs).unwrap_or(120);
+    tauri::async_runtime::spawn_blocking(move || {
+        freemydisk_core::startup::delay_startup_item(&id, secs)
+    })
+    .await
+    .map_err(ipc_error)?
+}
+
+#[tauri::command]
+#[allow(
+    non_snake_case,
+    reason = "Keep camelCase IPC aliases alongside snake_case arguments"
+)]
+async fn toggle_store_startup_task_cmd(
+    registry_path: Option<String>,
+    registryPath: Option<String>,
+    enable: freemydisk_platform::SettingState,
+) -> Result<(), String> {
+    let path = registry_path.or(registryPath).unwrap_or_default();
+    tauri::async_runtime::spawn_blocking(move || {
+        freemydisk_core::startup::toggle_store_startup_task(&path, enable)
+    })
+    .await
+    .map_err(ipc_error)?
+}
+
+#[tauri::command]
+#[allow(
+    non_snake_case,
+    reason = "Keep camelCase IPC aliases alongside snake_case arguments"
+)]
+async fn toggle_third_party_sched_task_cmd(
+    task_path: Option<String>,
+    taskPath: Option<String>,
+    enable: freemydisk_platform::SettingState,
+) -> Result<(), String> {
+    let path = task_path.or(taskPath).unwrap_or_default();
+    tauri::async_runtime::spawn_blocking(move || {
+        freemydisk_core::startup::toggle_third_party_sched_task(&path, enable)
+    })
+    .await
+    .map_err(ipc_error)?
+}
+
+#[tauri::command]
+#[allow(
+    non_snake_case,
+    reason = "Keep camelCase IPC aliases alongside snake_case arguments"
+)]
+async fn set_service_delayed_mode_cmd(
+    service_name: Option<String>,
+    serviceName: Option<String>,
+    delayed: freemydisk_platform::SettingState,
+) -> Result<(), String> {
+    let name = service_name.or(serviceName).unwrap_or_default();
+    tauri::async_runtime::spawn_blocking(move || {
+        freemydisk_core::startup::set_service_delayed_mode(&name, delayed)
+    })
+    .await
+    .map_err(ipc_error)?
+}
+
+#[tauri::command]
+#[allow(
+    non_snake_case,
+    reason = "Keep camelCase IPC aliases alongside snake_case arguments"
+)]
+async fn undo_boot_change_cmd(
+    change_id: Option<String>,
+    changeId: Option<String>,
+) -> Result<String, String> {
+    let id = change_id.or(changeId).unwrap_or_default();
+    tauri::async_runtime::spawn_blocking(move || freemydisk_core::startup::undo_boot_change(&id))
+        .await
+        .map_err(ipc_error)?
+}
+
+#[tauri::command]
+async fn scan_orphan_registry_entries_cmd(
+) -> Vec<freemydisk_core::system_maintenance::OrphanRegistryItem> {
+    tauri::async_runtime::spawn_blocking(
+        freemydisk_core::system_maintenance::scan_orphan_registry_entries,
+    )
+    .await
+    .unwrap_or_default()
+}
+
+#[tauri::command]
+async fn clean_orphan_registry_entries_cmd(
+    ids: Vec<String>,
+) -> freemydisk_core::system_maintenance::RegistryCleanResult {
+    tauri::async_runtime::spawn_blocking(move || {
+        freemydisk_core::system_maintenance::clean_orphan_registry_entries(&ids)
+    })
+    .await
+    .unwrap_or(freemydisk_core::system_maintenance::RegistryCleanResult {
+        cleaned: 0,
+        skipped: 0,
+        backup_dir: String::new(),
+        errors: vec!["Worker task failed".into()],
+    })
+}
+
+#[tauri::command]
+async fn scan_security_checks_cmd() -> Vec<freemydisk_core::system_maintenance::SecurityCheckStatus>
+{
+    tauri::async_runtime::spawn_blocking(freemydisk_core::system_maintenance::scan_security_checks)
+        .await
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+#[allow(
+    non_snake_case,
+    reason = "Keep camelCase IPC aliases alongside snake_case arguments"
+)]
+async fn fix_security_check_cmd(
+    check_id: Option<String>,
+    checkId: Option<String>,
+) -> Result<String, String> {
+    let id = check_id.or(checkId).unwrap_or_default();
+    tauri::async_runtime::spawn_blocking(move || {
+        freemydisk_core::system_maintenance::fix_security_check(&id)
+    })
+    .await
+    .map_err(ipc_error)?
+}
+
+#[tauri::command]
+async fn load_care_undo_cmd() -> Vec<freemydisk_core::system_maintenance::CareUndoEntry> {
+    tauri::async_runtime::spawn_blocking(freemydisk_core::system_maintenance::load_care_undo)
+        .await
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+#[allow(
+    non_snake_case,
+    reason = "Keep camelCase IPC aliases alongside snake_case arguments"
+)]
+async fn undo_care_entry_cmd(
+    entry_id: Option<String>,
+    entryId: Option<String>,
+) -> Result<String, String> {
+    let id = entry_id.or(entryId).unwrap_or_default();
+    tauri::async_runtime::spawn_blocking(move || {
+        freemydisk_core::system_maintenance::undo_care_entry(&id)
+    })
+    .await
+    .map_err(ipc_error)?
+}
+
+#[tauri::command]
+async fn scan_drive_health_cmd() -> freemydisk_core::system_maintenance::DriveHealthReport {
+    tauri::async_runtime::spawn_blocking(freemydisk_core::system_maintenance::scan_drive_health)
+        .await
+        .unwrap_or_else(|_| freemydisk_core::system_maintenance::scan_drive_health())
 }
 
 #[tauri::command]
@@ -169,6 +586,18 @@ impl LeftoverScanRegistry {
             groups
                 .iter()
                 .flat_map(|g| g.items.iter().map(|i| i.path_or_key.as_str())),
+        );
+    }
+
+    /// Keeps only the groups from the newest scan, so rescanning does not keep
+    /// paths that are no longer offered.
+    fn replace_groups(&self, groups: &[freemydisk_core::applications::LeftoverGroup]) {
+        let mut set = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        set.clear();
+        set.extend(
+            groups
+                .iter()
+                .flat_map(|g| g.items.iter().map(|i| i.path_or_key.trim().to_lowercase())),
         );
     }
 
@@ -202,8 +631,10 @@ impl ScannedPathSet {
             .to_lowercase()
     }
 
-    fn record<'a>(&self, paths: impl Iterator<Item = &'a Path>) {
+    /// Stores the paths found by the newest scan, replacing the previous set.
+    fn replace<'a>(&self, paths: impl Iterator<Item = &'a Path>) {
         let mut set = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        set.clear();
         set.extend(paths.map(Self::key));
     }
 
@@ -232,6 +663,17 @@ pub struct LargeFileScanRegistry(ScannedPathSet);
 /// Folders returned by project-artifact scans.
 #[derive(Default, Clone)]
 pub struct ArtifactScanRegistry(ScannedPathSet);
+
+#[derive(Default)]
+struct ReviewedWorktrees(Mutex<HashSet<PathBuf>>);
+
+type ReviewTargets = Mutex<decision::Targets>;
+
+#[derive(Default)]
+struct PinnedToolchains(Mutex<HashSet<String>>);
+
+#[derive(Default, Clone)]
+struct PackageRegistry(Arc<Mutex<freemydisk_core::storage::package_duplicates::PackageSelection>>);
 
 const NOT_IN_SCAN: &str = "Not found by the last scan. Scan again before removing it.";
 
@@ -311,6 +753,14 @@ fn ipc_error(e: impl std::fmt::Display) -> String {
     freemydisk_core::filesystem::crash_report::sanitize_diagnostic_text(&raw)
 }
 
+fn spawn_with_app<R: Send + 'static>(
+    app: &AppHandle,
+    worker: impl FnOnce(AppHandle) -> R + Send + 'static,
+) -> tauri::async_runtime::JoinHandle<R> {
+    let owned = app.clone();
+    tauri::async_runtime::spawn_blocking(move || worker(owned))
+}
+
 fn get_journal(app: &AppHandle) -> Result<CrashRecoveryJournal, String> {
     app.state::<JournalState>().0.clone()
 }
@@ -319,11 +769,14 @@ fn begin_operation(app: &AppHandle, kind: &str) -> OperationGuard {
     app.state::<OperationRegistry>().begin(kind)
 }
 
+fn begin_exclusive_operation(app: &AppHandle, kind: &str) -> OperationGuard {
+    app.state::<OperationRegistry>().begin_exclusive(kind)
+}
+
 fn get_lock_dir(app: &AppHandle) -> Result<PathBuf, String> {
     let app_dir = app.path().app_data_dir().map_err(ipc_error)?;
-    let lock_dir = app_dir.join("locks");
-    let _ = std::fs::create_dir_all(&lock_dir);
-    Ok(lock_dir)
+    // PlatformFilesystem creates the parent when acquiring the actual lock.
+    Ok(app_dir.join("locks"))
 }
 
 const BUSY_MESSAGE: &str = "Another cleanup is running. Try again when it finishes.";
@@ -408,28 +861,10 @@ fn log_plugin<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
 }
 
 #[tauri::command]
-fn log_frontend_exception(error: String, stack: Option<String>) -> Result<(), String> {
-    log::error!("Frontend Exception: {} | Stack: {:?}", error, stack);
-    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
-        let log_dir = std::path::PathBuf::from(local_app_data)
-            .join("FreeMyDisk")
-            .join("logs");
-        let _ = std::fs::create_dir_all(&log_dir);
-        let log_file = log_dir.join("frontend_errors.log");
-        use std::io::Write;
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(log_file)
-        {
-            let timestamp = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            let _ = writeln!(f, "[{}] Error: {} | Stack: {:?}", timestamp, error, stack);
-        }
-    }
-    Ok(())
+async fn log_frontend_exception(error: String, stack: Option<String>) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || runtime::log_frontend_exception(error, stack))
+        .await
+        .map_err(ipc_error)?
 }
 
 #[tauri::command]
@@ -461,22 +896,30 @@ fn cancel_pending_reboot_deletion(path: String) -> Result<(), String> {
 
 #[tauri::command]
 async fn scan_cleanup_rules(app: AppHandle) -> Result<Vec<RuleScanSummary>, String> {
-    let operation = begin_operation(&app, "cleanup");
+    let operation = begin_exclusive_operation(&app, "cleanup");
     let cancel = operation.token();
-    let scan_cache = app.state::<RuleScanCache>().inner().clone();
     let app_dir = app.path().app_data_dir().map_err(ipc_error)?;
-    let app_emitter = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let _bg_guard = freemydisk_platform::io_priority::BackgroundExecutionGuard::enter();
         let mut engine = RuleEngine::new();
         let custom_rules_dir = app_dir.join("custom_rules");
         let _ = engine.load_custom_rules_from_dir(&custom_rules_dir);
 
-        let app_emit_cb = app_emitter.clone();
+        let mut last_update = None;
         let mut summaries = engine
             .scan_all_with_progress(&cancel, |rule_name, completed, total, bytes_found| {
+                if cancel.is_cancelled()
+                    || !runtime::should_emit_progress(
+                        &mut last_update,
+                        std::time::Instant::now(),
+                        completed,
+                        total,
+                    )
+                {
+                    return;
+                }
                 let pct = ((completed * 100) / total.max(1)).clamp(1, 100) as u8;
-                let _ = app_emit_cb.emit(
+                let _ = app.emit(
                     "scan-progress",
                     AppScanProgress {
                         scan_type: "cleanup".to_string(),
@@ -485,7 +928,7 @@ async fn scan_cleanup_rules(app: AppHandle) -> Result<Vec<RuleScanSummary>, Stri
                         items_scanned: completed as u64,
                         current_path: rule_name.to_string(),
                         bytes_found,
-                        is_complete: completed >= total,
+                        is_complete: false,
                     },
                 );
             })
@@ -540,27 +983,28 @@ async fn scan_cleanup_rules(app: AppHandle) -> Result<Vec<RuleScanSummary>, Stri
             }
         }
 
-        scan_cache.replace(
-            summaries
-                .iter_mut()
-                .map(|s| (s.rule_id.clone(), std::mem::take(&mut s.all_candidates)))
-                .collect(),
-        );
+        operation.publish(|| {
+            app.state::<RuleScanCache>().replace(
+                summaries
+                    .iter_mut()
+                    .map(|s| (s.rule_id.clone(), std::mem::take(&mut s.all_candidates)))
+                    .collect(),
+            );
 
-        let total_bytes: u64 = summaries.iter().map(|s| s.total_bytes).sum();
-        let _ = app_emitter.emit(
-            "scan-progress",
-            AppScanProgress {
-                scan_type: "cleanup".to_string(),
-                stage: "Cleanup scan completed".to_string(),
-                percent: 100,
-                items_scanned: summaries.len() as u64,
-                current_path: String::new(),
-                bytes_found: total_bytes,
-                is_complete: true,
-            },
-        );
-
+            let total_bytes: u64 = summaries.iter().map(|s| s.total_bytes).sum();
+            let _ = app.emit(
+                "scan-progress",
+                AppScanProgress {
+                    scan_type: "cleanup".to_string(),
+                    stage: "Cleanup scan completed".to_string(),
+                    percent: 100,
+                    items_scanned: summaries.len() as u64,
+                    current_path: String::new(),
+                    bytes_found: total_bytes,
+                    is_complete: true,
+                },
+            );
+        })?;
         trim_process_working_set();
         Ok(summaries)
     })
@@ -569,7 +1013,10 @@ async fn scan_cleanup_rules(app: AppHandle) -> Result<Vec<RuleScanSummary>, Stri
 }
 
 #[tauri::command]
-#[allow(non_snake_case)]
+#[allow(
+    non_snake_case,
+    reason = "Keep camelCase IPC aliases alongside snake_case arguments"
+)]
 async fn close_locking_process(
     process_name: Option<String>,
     processName: Option<String>,
@@ -599,7 +1046,10 @@ async fn close_locking_process(
 }
 
 #[tauri::command]
-#[allow(non_snake_case)]
+#[allow(
+    non_snake_case,
+    reason = "Keep camelCase IPC aliases alongside snake_case arguments"
+)]
 async fn close_all_locking_processes(
     process_names: Option<Vec<String>>,
     processNames: Option<Vec<String>>,
@@ -649,8 +1099,25 @@ struct CleanupPlanInput {
 /// Message shown for items left alone because they need administrator rights.
 const NEEDS_ADMIN_REASON: &str = "needs_administrator";
 
+fn append_admin_skips(summary: &mut DisposalSummary, admin_skipped: Vec<RuleScanCandidate>) {
+    summary.total_requested_items += admin_skipped.len();
+    summary.skipped_items += admin_skipped.len();
+    summary
+        .results
+        .extend(admin_skipped.into_iter().map(|c| DisposalItemResult {
+            path: c.path,
+            success: false,
+            bytes_freed: 0,
+            route_used: "skipped".to_string(),
+            error: Some(NEEDS_ADMIN_REASON.to_string()),
+        }));
+}
+
 #[tauri::command]
-#[allow(non_snake_case)]
+#[allow(
+    non_snake_case,
+    reason = "Keep camelCase IPC aliases alongside snake_case arguments"
+)]
 async fn execute_cleanup_rules(
     app: AppHandle,
     rule_ids: Option<Vec<String>>,
@@ -661,17 +1128,15 @@ async fn execute_cleanup_rules(
 ) -> Result<DisposalSummary, String> {
     let operation = begin_operation(&app, "disposal");
     let cancel = operation.token();
-    let failed_trash = app.state::<FailedTrashRegistry>().inner().clone();
-    let scan_cache = app.state::<RuleScanCache>().inner().clone();
+    let failed_trash = app.state::<FailedTrashRegistry>();
+    let scan_cache = app.state::<RuleScanCache>();
     let journal = get_journal(&app)?;
 
-    let effective_rule_ids = if let Some(ids) = rule_ids.or(ruleIds) {
-        ids
-    } else if let Some(p) = &plan {
-        p.rule_ids.clone().unwrap_or_default()
-    } else {
-        Vec::new()
-    };
+    let mut plan = plan;
+    let effective_rule_ids = rule_ids
+        .or(ruleIds)
+        .or_else(|| plan.as_mut()?.rule_ids.take())
+        .unwrap_or_default();
     if effective_rule_ids.is_empty() {
         return Err("Select at least one cleanup rule.".to_string());
     }
@@ -698,18 +1163,18 @@ async fn execute_cleanup_rules(
             .and_then(|p| p.close_locking_apps)
             .unwrap_or(false);
 
-    // Dispose of exactly what the last scan found. Anything created since, or never
-    // shown to the user, is left alone.
+    // Dispose of exactly what the last scan found. Preview must use the same filters and plan.
     let candidates = if is_dry_run {
-        scan_cache.peek(&effective_rule_ids)
+        scan_cache.preview(&effective_rule_ids)
     } else {
-        scan_cache.take(&effective_rule_ids).map_err(|missing| {
-            format!(
-                "Scan again before cleaning: {} selected rule(s) have no current scan results.",
-                missing.len()
-            )
-        })?
-    };
+        scan_cache.take(&effective_rule_ids)
+    }
+    .map_err(|missing| {
+        format!(
+            "Scan again before cleaning: {} selected rule(s) have no current scan results.",
+            missing.len()
+        )
+    })?;
     // Without administrator rights, items under Windows folders can only fail
     // (Access is denied), so they are reported as needing administrator instead
     // of being tried. Callers may still ask for them explicitly.
@@ -735,18 +1200,21 @@ async fn execute_cleanup_rules(
         .map(|d| d.join("custom_rules"));
 
     let lock_dir = get_lock_dir(&app)?;
-    let res = tauri::async_runtime::spawn_blocking(move || {
+    let res = spawn_with_app(&app, move |app| {
         let _bg_guard = freemydisk_platform::io_priority::BackgroundExecutionGuard::enter();
         let platform = get_platform();
 
+        let plan = CleanupPlan::from_candidates(candidates);
         if is_dry_run {
+            let mut total_bytes = plan.total_reclaimable_bytes;
             #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
-            let mut results: Vec<DisposalItemResult> = candidates
-                .iter()
-                .map(|c| DisposalItemResult {
-                    path: c.path.clone(),
+            let mut results: Vec<DisposalItemResult> = plan
+                .items
+                .into_iter()
+                .map(|item| DisposalItemResult {
+                    path: item.original_path,
                     success: true,
-                    bytes_freed: c.size_bytes,
+                    bytes_freed: item.size_bytes,
                     route_used: "dry_run".to_string(),
                     error: None,
                 })
@@ -756,6 +1224,7 @@ async fn execute_cleanup_rules(
             if empty_recycle_bin {
                 use freemydisk_platform::windows::maintenance::WindowsSystemMaintenanceHandler;
                 if let Ok((bin_bytes, _)) = WindowsSystemMaintenanceHandler::query_recycle_bin() {
+                    total_bytes = total_bytes.saturating_add(bin_bytes);
                     results.insert(
                         0,
                         DisposalItemResult {
@@ -770,9 +1239,9 @@ async fn execute_cleanup_rules(
             }
 
             let total_items = results.len();
-            let total_bytes = results.iter().map(|r| r.bytes_freed).sum();
+
             trim_process_working_set();
-            return Ok(DisposalSummary {
+            let mut preview = DisposalSummary {
                 session_id: "dry-run-simulation".to_string(),
                 total_freed_bytes: total_bytes,
                 successful_items: total_items,
@@ -782,11 +1251,12 @@ async fn execute_cleanup_rules(
                 total_requested_items: total_items,
                 results,
                 failed_trash_paths: Vec::new(),
-            });
+            };
+            append_admin_skips(&mut preview, admin_skipped);
+            return Ok(preview);
         }
 
         if should_close_apps {
-            let mut closed_any = false;
             let mut engine = RuleEngine::new();
             if let Some(dir) = &custom_rules_dir {
                 let _ = engine.load_custom_rules_from_dir(dir);
@@ -798,18 +1268,7 @@ async fn execute_cleanup_rules(
                 .flat_map(|r| r.rule.locking_processes.iter().map(|n| n.to_lowercase()))
                 .collect();
             if let Ok(procs) = platform.list_running_processes() {
-                for p in procs
-                    .iter()
-                    .filter(|p| locking.contains(&p.name.to_lowercase()))
-                {
-                    if ProcessController::graceful_terminate(p.pid, &p.name).unwrap_or(false) {
-                        closed_any = true;
-                    }
-                }
-            }
-            if closed_any {
-                // Give Windows a moment to release locks on memory-mapped cache files.
-                std::thread::sleep(std::time::Duration::from_millis(300));
+                ProcessController::close_matching(&procs, &locking);
             }
         }
 
@@ -832,8 +1291,6 @@ async fn execute_cleanup_rules(
             None
         };
 
-        let plan = CleanupPlan::from_candidates(candidates);
-        let app_emit_cb = app.clone();
         let mut summary = DisposalEngine::execute_plan_with_progress(
             &plan.items,
             &platform,
@@ -843,7 +1300,7 @@ async fn execute_cleanup_rules(
             &cancel,
             |idx, total, path, bytes_freed| {
                 let pct = ((idx * 100) / total.max(1)).clamp(1, 100) as u8;
-                let _ = app_emit_cb.emit(
+                let _ = app.emit(
                     "scan-progress",
                     AppScanProgress {
                         scan_type: "disposal".to_string(),
@@ -870,17 +1327,7 @@ async fn execute_cleanup_rules(
             summary.results.insert(0, result);
         }
 
-        summary.total_requested_items += admin_skipped.len();
-        summary.skipped_items += admin_skipped.len();
-        summary
-            .results
-            .extend(admin_skipped.into_iter().map(|c| DisposalItemResult {
-                path: c.path,
-                success: false,
-                bytes_freed: 0,
-                route_used: "skipped".to_string(),
-                error: Some(NEEDS_ADMIN_REASON.to_string()),
-            }));
+        append_admin_skips(&mut summary, admin_skipped);
 
         // TRIM the drives that were actually cleaned, not only C:.
         if summary.total_freed_bytes >= 5 * 1024 * 1024 * 1024 {
@@ -981,7 +1428,7 @@ async fn retry_failed_trash(app: AppHandle, path: String) -> Result<DisposalItem
     let operation = begin_operation(&app, "disposal");
     let cancel = operation.token();
     let journal = get_journal(&app)?;
-    let failed_trash = app.state::<FailedTrashRegistry>().inner().clone();
+    let failed_trash = app.state::<FailedTrashRegistry>();
     let lock_dir = get_lock_dir(&app)?;
     let pb = PathBuf::from(&path);
     // Same rule as force_delete_permanently: only items whose trash failed.
@@ -1035,7 +1482,7 @@ async fn force_delete_permanently(
 ) -> Result<DisposalItemResult, String> {
     let _operation = begin_operation(&app, "disposal");
     let journal = get_journal(&app)?;
-    let failed_trash = app.state::<FailedTrashRegistry>().inner().clone();
+    let failed_trash = app.state::<FailedTrashRegistry>();
     let pb = PathBuf::from(path);
     if !failed_trash.contains(&pb) {
         return Err(
@@ -1060,14 +1507,23 @@ async fn force_delete_permanently(
 }
 
 #[tauri::command]
-fn get_storage_volumes() -> Result<Vec<StorageVolumeInfo>, String> {
-    let platform = get_platform();
-    Ok(StorageAnalyzer::list_volumes(&platform))
+async fn get_storage_volumes() -> Result<Vec<StorageVolumeInfo>, String> {
+    tauri::async_runtime::spawn_blocking(|| StorageAnalyzer::list_volumes(&get_platform()))
+        .await
+        .map_err(ipc_error)
 }
 
 #[tauri::command]
 fn cancel_active_scan(ops: State<'_, OperationRegistry>, kind: Option<String>) -> bool {
     ops.cancel(kind.as_deref()) > 0
+}
+
+/// Kinds of the operations running right now (for example `disposal` or
+/// `storage`), so a page opened mid-operation can show it instead of
+/// offering to start the same work again.
+#[tauri::command]
+fn get_active_operations(ops: State<'_, OperationRegistry>) -> Vec<String> {
+    ops.active_kinds()
 }
 
 #[tauri::command]
@@ -1077,7 +1533,10 @@ async fn get_application_icons(paths: Vec<String>) -> Result<Vec<ApplicationIcon
         .map_err(ipc_error)
 }
 
-#[allow(non_snake_case)]
+#[allow(
+    non_snake_case,
+    reason = "Keep camelCase IPC aliases alongside snake_case arguments"
+)]
 async fn scan_storage_tree(
     app: AppHandle,
     ops: State<'_, OperationRegistry>,
@@ -1086,54 +1545,106 @@ async fn scan_storage_tree(
     maxDepth: Option<usize>,
 ) -> Result<StorageTreeNode, String> {
     let effective_depth = max_depth.or(maxDepth).unwrap_or(3);
-    let operation = ops.begin("storage");
+    let operation = ops.begin_exclusive("storage");
     let cancel = operation.token();
-    let cancel_for_task = cancel.clone();
 
     let _ = app.emit(
         "scan-progress",
         AppScanProgress {
             scan_type: "storage".to_string(),
-            stage: format!("Scanning storage hierarchy: {}", path),
-            percent: 25,
-            items_scanned: 1,
+            stage: format!("Сканирование: {}", path),
+            percent: 2,
+            items_scanned: 0,
             current_path: path.clone(),
             bytes_found: 0,
             is_complete: false,
         },
     );
 
-    let path_clone = path.clone();
-    let res = tauri::async_runtime::spawn_blocking(move || {
+    let res = spawn_with_app(&app, move |app| {
         let platform = get_platform();
-        let pb = PathBuf::from(path_clone);
-        StorageAnalyzer::scan_directory(&pb, effective_depth, &platform, &cancel_for_task)
-            .map_err(ipc_error)
+        let pb = PathBuf::from(&path);
+        let target_used_bytes = StorageAnalyzer::list_volumes(&platform)
+            .into_iter()
+            .find(|v| {
+                v.mount_point
+                    .trim_end_matches(['\\', '/'])
+                    .eq_ignore_ascii_case(path.trim_end_matches(['\\', '/']))
+            })
+            .map(|v| v.total_bytes.saturating_sub(v.available_bytes))
+            .unwrap_or(0);
+
+        StorageAnalyzer::scan_directory_with_progress(
+            &pb,
+            effective_depth,
+            &platform,
+            &cancel,
+            |prog| {
+                if cancel.is_cancelled() {
+                    return;
+                }
+                let pct_by_bytes = prog
+                    .bytes_found
+                    .saturating_mul(95)
+                    .checked_div(target_used_bytes)
+                    .unwrap_or(0)
+                    .min(98) as u8;
+                let pct_by_roots = prog
+                    .completed_roots
+                    .saturating_mul(95)
+                    .checked_div(prog.total_roots)
+                    .unwrap_or(0)
+                    .min(98) as u8;
+                let pct = pct_by_bytes.max(pct_by_roots).clamp(3, 98);
+                let _ = app.emit(
+                    "scan-progress",
+                    AppScanProgress {
+                        scan_type: "storage".to_string(),
+                        stage: format!("Сканирование: {}", path),
+                        percent: pct,
+                        items_scanned: prog.items_scanned,
+                        current_path: prog.current_path.to_string_lossy().to_string(),
+                        bytes_found: prog.bytes_found,
+                        is_complete: false,
+                    },
+                );
+            },
+        )
+        .map_err(ipc_error)
     })
     .await
     .map_err(ipc_error)?;
 
     if let Ok(ref tree) = res {
-        let _ = app.emit(
-            "scan-progress",
-            AppScanProgress {
-                scan_type: "storage".to_string(),
-                stage: "Storage hierarchy scan completed".to_string(),
-                percent: 100,
-                items_scanned: tree.file_count + tree.dir_count,
-                current_path: path,
-                bytes_found: tree.size_bytes,
-                is_complete: true,
-            },
-        );
+        operation.publish(|| {
+            // Persist a compact snapshot automatically for "Space Changes" comparisons
+            if let Err(err) = freemydisk_core::storage::space_changes::save_snapshot_from_tree(tree)
+            {
+                log::warn!("Failed to persist space snapshot: {}", err);
+            }
+            let _ = app.emit(
+                "scan-progress",
+                AppScanProgress {
+                    scan_type: "storage".to_string(),
+                    stage: "Storage hierarchy scan completed".to_string(),
+                    percent: 100,
+                    items_scanned: tree.file_count + tree.dir_count,
+                    current_path: tree.path.to_string_lossy().into_owned(),
+                    bytes_found: tree.size_bytes,
+                    is_complete: true,
+                },
+            );
+        })?;
+        trim_process_working_set();
     }
-
-    trim_process_working_set();
     res
 }
 
 #[tauri::command]
-#[allow(non_snake_case)]
+#[allow(
+    non_snake_case,
+    reason = "Keep camelCase IPC aliases alongside snake_case arguments"
+)]
 async fn scan_directory_storage(
     app: AppHandle,
     ops: State<'_, OperationRegistry>,
@@ -1145,7 +1656,10 @@ async fn scan_directory_storage(
 }
 
 #[tauri::command]
-#[allow(non_snake_case)]
+#[allow(
+    non_snake_case,
+    reason = "Keep camelCase IPC aliases alongside snake_case arguments"
+)]
 async fn scan_heavy_folders(
     app: AppHandle,
     ops: State<'_, OperationRegistry>,
@@ -1156,60 +1670,82 @@ async fn scan_heavy_folders(
     let effective_min = min_size_bytes
         .or(minSizeBytes)
         .unwrap_or(1024 * 1024 * 1024);
-    let operation = ops.begin("heavy_folders");
+    let operation = ops.begin_exclusive("heavy_folders");
     let cancel = operation.token();
-    let cancel_for_task = cancel.clone();
-    let app_emitter = app.clone();
-    let res = tauri::async_runtime::spawn_blocking(move || {
-        let pb = PathBuf::from(root);
-        let app_emit_cb = app_emitter.clone();
-        HeavyFoldersScanner::scan_heavy_folders_with_progress(
-            &pb,
-            effective_min,
-            6,
-            &cancel_for_task,
-            |current_path, items_scanned, bytes_found| {
-                let pct = ((items_scanned % 99) + 1).min(99) as u8;
-                let _ = app_emit_cb.emit(
-                    "scan-progress",
-                    AppScanProgress {
-                        scan_type: "heavy_folders".to_string(),
-                        stage: format!("Analyzing directory weights ({} scanned)", items_scanned),
-                        percent: pct,
-                        items_scanned,
-                        current_path: current_path.to_string_lossy().to_string(),
-                        bytes_found,
-                        is_complete: false,
-                    },
-                );
-            },
-        )
+    let res = spawn_with_app(&app, move |app| {
+        let pb = PathBuf::from(&root);
+        let platform = get_platform();
+        let target_used_bytes = StorageAnalyzer::list_volumes(&platform)
+            .into_iter()
+            .find(|v| {
+                v.mount_point
+                    .trim_end_matches(['\\', '/'])
+                    .eq_ignore_ascii_case(root.trim_end_matches(['\\', '/']))
+            })
+            .map(|v| v.total_bytes.saturating_sub(v.available_bytes))
+            .unwrap_or(0);
+        let root_label = root;
+        HeavyFoldersScanner::scan_heavy_folders_streaming(&pb, effective_min, 6, &cancel, |prog| {
+            if cancel.is_cancelled() {
+                return;
+            }
+            let pct_by_bytes = prog
+                .bytes_found
+                .saturating_mul(95)
+                .checked_div(target_used_bytes)
+                .unwrap_or(0)
+                .min(98) as u8;
+            let pct_by_roots = prog
+                .completed_roots
+                .saturating_mul(95)
+                .checked_div(prog.total_roots)
+                .unwrap_or(0)
+                .min(98) as u8;
+            let pct = pct_by_bytes.max(pct_by_roots).clamp(3, 98);
+            let _ = app.emit(
+                "scan-progress",
+                AppScanProgress {
+                    scan_type: "heavy_folders".to_string(),
+                    stage: format!("Анализ тяжёлых папок: {}", root_label),
+                    percent: pct,
+                    items_scanned: prog.items_scanned,
+                    current_path: prog.current_path.to_string_lossy().to_string(),
+                    bytes_found: prog.bytes_found,
+                    is_complete: false,
+                },
+            );
+        })
         .map_err(ipc_error)
     })
     .await
     .map_err(ipc_error)?;
 
     if let Ok(ref result) = res {
-        let _ = app.emit(
-            "scan-progress",
-            AppScanProgress {
-                scan_type: "heavy_folders".to_string(),
-                stage: "Heavy folder analysis completed".to_string(),
-                percent: 100,
-                items_scanned: result.total_scanned_files,
-                current_path: String::new(),
-                bytes_found: result.total_scanned_bytes,
-                is_complete: true,
-            },
-        );
+        operation.publish(|| {
+            let _ = app.emit(
+                "scan-progress",
+                AppScanProgress {
+                    scan_type: "heavy_folders".to_string(),
+                    stage: "Heavy folder analysis completed".to_string(),
+                    percent: 100,
+                    items_scanned: result.total_scanned_files,
+                    current_path: String::new(),
+                    bytes_found: result.total_scanned_bytes,
+                    is_complete: true,
+                },
+            );
+        })?;
+        trim_process_working_set();
     }
-
-    trim_process_working_set();
     res
 }
 
 #[tauri::command]
-#[allow(non_snake_case, clippy::too_many_arguments)]
+#[allow(
+    non_snake_case,
+    clippy::too_many_arguments,
+    reason = "Keep camelCase IPC aliases alongside snake_case arguments"
+)]
 async fn scan_large_files(
     app: AppHandle,
     ops: State<'_, OperationRegistry>,
@@ -1231,24 +1767,26 @@ async fn scan_large_files(
     }
 
     let effective_min = min_size_bytes.or(minSizeBytes).unwrap_or(100 * 1024 * 1024);
-    let operation = ops.begin("large_files");
+    let operation = ops.begin_exclusive("large_files");
     let cancel = operation.token();
-    let cancel_for_task = cancel.clone();
-    let app_emitter = app.clone();
-    let res = tauri::async_runtime::spawn_blocking(move || {
+    let res = spawn_with_app(&app, move |app| {
         let pbs: Vec<PathBuf> = targets.into_iter().map(PathBuf::from).collect();
-        let app_emit_cb = app_emitter.clone();
         LargeFilesScanner::scan_large_files_with_progress(
             &pbs,
             effective_min,
-            &cancel_for_task,
+            &cancel,
             |current_path, items_scanned, bytes_found| {
-                let pct = ((items_scanned % 99) + 1).min(99) as u8;
-                let _ = app_emit_cb.emit(
+                if cancel.is_cancelled() {
+                    return;
+                }
+                let pct = (3
+                    + ((items_scanned.saturating_mul(95)) / items_scanned.saturating_add(250_000)))
+                .clamp(3, 98) as u8;
+                let _ = app.emit(
                     "scan-progress",
                     AppScanProgress {
                         scan_type: "large_files".to_string(),
-                        stage: format!("Scanning large files ({} scanned)", items_scanned),
+                        stage: format!("Поиск крупных файлов ({} проверено)", items_scanned),
                         percent: pct,
                         items_scanned,
                         current_path: current_path.to_string_lossy().to_string(),
@@ -1264,24 +1802,25 @@ async fn scan_large_files(
     .map_err(ipc_error)?;
 
     if let Ok(ref result) = res {
-        app.state::<LargeFileScanRegistry>()
-            .0
-            .record(result.files.iter().map(|f| f.path.as_path()));
-        let _ = app.emit(
-            "scan-progress",
-            AppScanProgress {
-                scan_type: "large_files".to_string(),
-                stage: "Large files scan completed".to_string(),
-                percent: 100,
-                items_scanned: result.total_files as u64,
-                current_path: String::new(),
-                bytes_found: result.total_bytes,
-                is_complete: true,
-            },
-        );
+        operation.publish(|| {
+            app.state::<LargeFileScanRegistry>()
+                .0
+                .replace(result.files.iter().map(|f| f.path.as_path()));
+            let _ = app.emit(
+                "scan-progress",
+                AppScanProgress {
+                    scan_type: "large_files".to_string(),
+                    stage: "Large files scan completed".to_string(),
+                    percent: 100,
+                    items_scanned: result.total_files as u64,
+                    current_path: String::new(),
+                    bytes_found: result.total_bytes,
+                    is_complete: true,
+                },
+            );
+        })?;
+        trim_process_working_set();
     }
-
-    trim_process_working_set();
     res
 }
 
@@ -1289,8 +1828,8 @@ async fn scan_large_files(
 async fn trash_large_file(app: AppHandle, path: String) -> Result<DisposalItemResult, String> {
     let _operation = begin_operation(&app, "disposal");
     let journal = get_journal(&app)?;
-    let failed_trash = app.state::<FailedTrashRegistry>().inner().clone();
-    let scanned = app.state::<LargeFileScanRegistry>().inner().clone();
+    let failed_trash = app.state::<FailedTrashRegistry>();
+    let scanned = app.state::<LargeFileScanRegistry>();
     let (known, _) = scanned.0.partition(vec![path]);
     let Some(pb) = known.into_iter().next() else {
         return Err(NOT_IN_SCAN.to_string());
@@ -1306,11 +1845,15 @@ async fn trash_large_file(app: AppHandle, path: String) -> Result<DisposalItemRe
         failed_trash.record_item(r);
         scanned.0.forget_removed(std::iter::once(r));
     }
+    trim_process_working_set();
     res
 }
 
 #[tauri::command]
-#[allow(non_snake_case)]
+#[allow(
+    non_snake_case,
+    reason = "Keep camelCase IPC aliases alongside snake_case arguments"
+)]
 async fn trash_large_files(
     app: AppHandle,
     paths: Option<Vec<String>>,
@@ -1319,14 +1862,13 @@ async fn trash_large_files(
 ) -> Result<DisposalSummary, String> {
     let _operation = begin_operation(&app, "disposal");
     let journal = get_journal(&app)?;
-    let failed_trash = app.state::<FailedTrashRegistry>().inner().clone();
+    let failed_trash = app.state::<FailedTrashRegistry>();
     let effective_paths = paths.or(file_paths).or(filePaths).unwrap_or_default();
-    let scanned = app.state::<LargeFileScanRegistry>().inner().clone();
+    let scanned = app.state::<LargeFileScanRegistry>();
     let (pbs, unknown) = scanned.0.partition(effective_paths);
     let lock_dir = get_lock_dir(&app)?;
-    let res = tauri::async_runtime::spawn_blocking(move || {
+    let res = spawn_with_app(&app, move |app| {
         let platform = get_platform();
-        let app_clone = app.clone();
         LargeFilesScanner::trash_large_files_with_progress(
             &pbs,
             &platform,
@@ -1338,7 +1880,7 @@ async fn trash_large_files(
                 } else {
                     100
                 };
-                let _ = app_clone.emit(
+                let _ = app.emit(
                     "scan-progress",
                     AppScanProgress {
                         scan_type: "disposal".to_string(),
@@ -1362,11 +1904,16 @@ async fn trash_large_files(
         scanned.0.forget_removed(r.results.iter());
         add_unscanned(r, unknown);
     }
+    trim_process_working_set();
     res
 }
 
 #[tauri::command]
-#[allow(non_snake_case, clippy::too_many_arguments)]
+#[allow(
+    non_snake_case,
+    clippy::too_many_arguments,
+    reason = "Keep camelCase IPC aliases alongside snake_case arguments"
+)]
 async fn scan_duplicate_files(
     app: AppHandle,
     ops: State<'_, OperationRegistry>,
@@ -1389,26 +1936,37 @@ async fn scan_duplicate_files(
 
     let app_data = app.path().app_data_dir().ok();
     let effective_min = min_size_bytes.or(minSizeBytes).unwrap_or(1024 * 1024);
-    let operation = ops.begin("duplicates");
+    let operation = ops.begin_exclusive("duplicates");
     let cancel = operation.token();
-    let cancel_for_task = cancel.clone();
-    let app_emitter = app.clone();
-    let res = tauri::async_runtime::spawn_blocking(move || {
+    let res = spawn_with_app(&app, move |app| {
         let platform = get_platform();
         let pbs: Vec<PathBuf> = targets.into_iter().map(PathBuf::from).collect();
-        let cache = app_data.as_ref().and_then(|p| {
-            freemydisk_core::storage::duplicates::HashCache::open(&p.join("hash_cache.db")).ok()
+        let cache = std::sync::LazyLock::new(|| {
+            let dir = app_data.as_ref()?;
+            match freemydisk_core::storage::duplicates::HashCache::open(&dir.join("hash_cache.db"))
+            {
+                Ok(cache) => Some(cache),
+                Err(error) => {
+                    log::warn!(
+                        "Duplicate scan running without hash cache: {}",
+                        ipc_error(error)
+                    );
+                    None
+                }
+            }
         });
 
-        let app_emit_cb = app_emitter.clone();
-        DuplicateDetector::scan_duplicates_with_progress(
+        DuplicateDetector::scan_with_lazy_cache(
             &pbs,
             effective_min,
             &platform,
-            cache.as_ref(),
-            &cancel_for_task,
+            || cache.as_ref(),
+            &cancel,
             |stage, pct, items_scanned, current_path, bytes_found| {
-                let _ = app_emit_cb.emit(
+                if cancel.is_cancelled() {
+                    return;
+                }
+                let _ = app.emit(
                     "scan-progress",
                     AppScanProgress {
                         scan_type: "duplicates".to_string(),
@@ -1417,7 +1975,7 @@ async fn scan_duplicate_files(
                         items_scanned,
                         current_path: current_path.to_string_lossy().to_string(),
                         bytes_found,
-                        is_complete: pct >= 100,
+                        is_complete: false,
                     },
                 );
             },
@@ -1428,21 +1986,22 @@ async fn scan_duplicate_files(
     .map_err(ipc_error)?;
 
     if let Ok(ref result) = res {
-        let _ = app.emit(
-            "scan-progress",
-            AppScanProgress {
-                scan_type: "duplicates".to_string(),
-                stage: "Duplicate scan complete".to_string(),
-                percent: 100,
-                items_scanned: result.total_duplicate_files as u64,
-                current_path: String::new(),
-                bytes_found: result.total_potential_savings,
-                is_complete: true,
-            },
-        );
+        operation.publish(|| {
+            let _ = app.emit(
+                "scan-progress",
+                AppScanProgress {
+                    scan_type: "duplicates".to_string(),
+                    stage: "Duplicate scan complete".to_string(),
+                    percent: 100,
+                    items_scanned: result.total_duplicate_files as u64,
+                    current_path: String::new(),
+                    bytes_found: result.total_potential_savings,
+                    is_complete: true,
+                },
+            );
+        })?;
+        trim_process_working_set();
     }
-
-    trim_process_working_set();
     res
 }
 
@@ -1456,7 +2015,7 @@ async fn trash_duplicate_folders(
     let operation = begin_operation(&app, "disposal");
     let cancel = operation.token();
     let journal = get_journal(&app)?;
-    let failed_trash = app.state::<FailedTrashRegistry>().inner().clone();
+    let failed_trash = app.state::<FailedTrashRegistry>();
     let lock_dir = get_lock_dir(&app)?;
     let res = tauri::async_runtime::spawn_blocking(move || {
         let platform = get_platform();
@@ -1470,11 +2029,15 @@ async fn trash_duplicate_folders(
     if let Ok(ref r) = res {
         failed_trash.record_summary(r);
     }
+    trim_process_working_set();
     res
 }
 
 #[tauri::command]
-#[allow(non_snake_case)]
+#[allow(
+    non_snake_case,
+    reason = "Keep camelCase IPC aliases alongside snake_case arguments"
+)]
 async fn scan_project_artifacts(
     app: AppHandle,
     ops: State<'_, OperationRegistry>,
@@ -1489,28 +2052,70 @@ async fn scan_project_artifacts(
         .map(PathBuf::from)
         .collect();
 
-    let operation = ops.begin("projects");
+    let operation = ops.begin_exclusive("projects");
     let cancel = operation.token();
-    let cancel_for_task = cancel.clone();
+
+    let initial_path = target_roots
+        .first()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
 
     let _ = app.emit(
         "scan-progress",
         AppScanProgress {
             scan_type: "projects".to_string(),
-            stage: "Scanning developer artifacts (node_modules, target, build)...".to_string(),
-            percent: 25,
+            stage: "Сканирование проектов и артефактов сборки...".to_string(),
+            percent: 2,
             items_scanned: 0,
-            current_path: String::new(),
+            current_path: initial_path,
             bytes_found: 0,
             is_complete: false,
         },
     );
 
-    let res = tauri::async_runtime::spawn_blocking(move || {
-        freemydisk_core::cleanup::project_artifacts::ProjectArtifactScanner::scan(
+    let res = spawn_with_app(&app, move |app| {
+        let mut last_pct: u8 = 2;
+        freemydisk_core::cleanup::project_artifacts::ProjectArtifactScanner::scan_with_progress(
             &target_roots,
             effective_min,
-            &cancel_for_task,
+            &cancel,
+            |prog| {
+                if cancel.is_cancelled() {
+                    return;
+                }
+                let pct_by_units = prog
+                    .completed_units
+                    .saturating_mul(94)
+                    .checked_div(prog.total_units)
+                    .unwrap_or(0) as u8;
+                let activity = prog.dirs_scanned.saturating_add(prog.items_scanned / 25);
+                let pct_by_activity = (3 + activity
+                    .saturating_mul(92)
+                    .checked_div(activity.saturating_add(80_000))
+                    .unwrap_or(0)) as u8;
+                let raw_pct = if prog.total_units > 1 {
+                    pct_by_units.max(pct_by_activity.min(pct_by_units.saturating_add(8)))
+                } else {
+                    pct_by_activity
+                };
+                let pct = raw_pct.max(last_pct).clamp(3, 98);
+                last_pct = pct;
+                let _ = app.emit(
+                    "scan-progress",
+                    AppScanProgress {
+                        scan_type: "projects".to_string(),
+                        stage: format!(
+                            "Проектов: {} · папок: {}",
+                            prog.projects_found, prog.dirs_scanned
+                        ),
+                        percent: pct,
+                        items_scanned: prog.dirs_scanned.saturating_add(prog.items_scanned),
+                        current_path: prog.current_path.to_string_lossy().to_string(),
+                        bytes_found: prog.bytes_found,
+                        is_complete: false,
+                    },
+                );
+            },
         )
         .map_err(ipc_error)
     })
@@ -1518,24 +2123,26 @@ async fn scan_project_artifacts(
     .map_err(ipc_error)?;
 
     if let Ok(ref result) = res {
-        app.state::<ArtifactScanRegistry>().0.record(
-            result
-                .projects
-                .iter()
-                .flat_map(|p| p.artifacts.iter().map(|a| a.path.as_path())),
-        );
-        let _ = app.emit(
-            "scan-progress",
-            AppScanProgress {
-                scan_type: "projects".to_string(),
-                stage: "Project artifact scan completed".to_string(),
-                percent: 100,
-                items_scanned: result.total_artifacts as u64,
-                current_path: String::new(),
-                bytes_found: result.total_reclaimable_bytes,
-                is_complete: true,
-            },
-        );
+        operation.publish(|| {
+            app.state::<ArtifactScanRegistry>().0.replace(
+                result
+                    .projects
+                    .iter()
+                    .flat_map(|p| p.artifacts.iter().map(|a| a.path.as_path())),
+            );
+            let _ = app.emit(
+                "scan-progress",
+                AppScanProgress {
+                    scan_type: "projects".to_string(),
+                    stage: "Project artifact scan completed".to_string(),
+                    percent: 100,
+                    items_scanned: result.total_artifacts as u64,
+                    current_path: String::new(),
+                    bytes_found: result.total_reclaimable_bytes,
+                    is_complete: true,
+                },
+            );
+        })?;
     }
 
     trim_process_working_set();
@@ -1543,7 +2150,10 @@ async fn scan_project_artifacts(
 }
 
 #[tauri::command]
-#[allow(non_snake_case)]
+#[allow(
+    non_snake_case,
+    reason = "Keep camelCase IPC aliases alongside snake_case arguments"
+)]
 async fn clean_project_artifacts(
     app: AppHandle,
     artifact_paths: Option<Vec<String>>,
@@ -1552,9 +2162,9 @@ async fn clean_project_artifacts(
     let operation = begin_operation(&app, "disposal");
     let cancel = operation.token();
     let journal = get_journal(&app)?;
-    let failed_trash = app.state::<FailedTrashRegistry>().inner().clone();
+    let failed_trash = app.state::<FailedTrashRegistry>();
     let paths = artifact_paths.or(artifactPaths).unwrap_or_default();
-    let scanned = app.state::<ArtifactScanRegistry>().inner().clone();
+    let scanned = app.state::<ArtifactScanRegistry>();
     let (path_bufs, unknown) = scanned.0.partition(paths);
     let lock_dir = get_lock_dir(&app)?;
 
@@ -1573,6 +2183,7 @@ async fn clean_project_artifacts(
         scanned.0.forget_removed(r.results.iter());
         add_unscanned(r, unknown);
     }
+    trim_process_working_set();
     res
 }
 
@@ -1584,7 +2195,7 @@ async fn trash_duplicate_files(
     let operation = begin_operation(&app, "disposal");
     let cancel = operation.token();
     let journal = get_journal(&app)?;
-    let failed_trash = app.state::<FailedTrashRegistry>().inner().clone();
+    let failed_trash = app.state::<FailedTrashRegistry>();
     let lock_dir = get_lock_dir(&app)?;
     let res = tauri::async_runtime::spawn_blocking(move || {
         let platform = get_platform();
@@ -1596,21 +2207,27 @@ async fn trash_duplicate_files(
     if let Ok(ref r) = res {
         failed_trash.record_summary(r);
     }
+    trim_process_working_set();
     res
 }
 
 #[tauri::command]
-fn get_startup_items() -> Result<Vec<StartupItem>, String> {
-    StartupService::new().list_startup_items()
+async fn get_startup_items() -> Result<Vec<StartupItem>, String> {
+    tauri::async_runtime::spawn_blocking(|| StartupService::new().list_startup_items())
+        .await
+        .map_err(ipc_error)?
 }
 
 #[tauri::command]
-#[allow(non_snake_case)]
+#[allow(
+    non_snake_case,
+    reason = "Keep camelCase IPC aliases alongside snake_case arguments"
+)]
 async fn toggle_startup_item(
     id: Option<String>,
     item_id: Option<String>,
     itemId: Option<String>,
-    enable: bool,
+    enable: freemydisk_platform::SettingState,
 ) -> Result<bool, String> {
     let target_id = id
         .or(item_id)
@@ -1626,7 +2243,10 @@ async fn toggle_startup_item(
 }
 
 #[tauri::command]
-#[allow(non_snake_case)]
+#[allow(
+    non_snake_case,
+    reason = "Keep camelCase IPC aliases alongside snake_case arguments"
+)]
 async fn delete_startup_item(
     id: Option<String>,
     item_id: Option<String>,
@@ -1653,7 +2273,10 @@ async fn get_installed_applications() -> Result<Vec<InstalledAppInfo>, String> {
 }
 
 #[tauri::command]
-#[allow(non_snake_case)]
+#[allow(
+    non_snake_case,
+    reason = "Keep camelCase IPC aliases alongside snake_case arguments"
+)]
 async fn launch_uninstaller(app_id: Option<String>, appId: Option<String>) -> Result<(), String> {
     let id = app_id
         .or(appId)
@@ -1671,7 +2294,10 @@ async fn get_uwp_applications() -> Result<Vec<freemydisk_core::applications::Uwp
 }
 
 #[tauri::command]
-#[allow(non_snake_case)]
+#[allow(
+    non_snake_case,
+    reason = "Keep camelCase IPC aliases alongside snake_case arguments"
+)]
 async fn uninstall_uwp_application(
     package_full_name: Option<String>,
     packageFullName: Option<String>,
@@ -1691,7 +2317,7 @@ async fn uninstall_uwp_application(
 async fn scan_deep_leftovers(
     app: AppHandle,
 ) -> Result<Vec<freemydisk_core::applications::LeftoverGroup>, String> {
-    let scanned = app.state::<LeftoverScanRegistry>().inner().clone();
+    let scanned = app.state::<LeftoverScanRegistry>();
     let res = tauri::async_runtime::spawn_blocking(|| {
         let _bg_guard = freemydisk_platform::io_priority::BackgroundExecutionGuard::enter();
         ApplicationService::new().scan_deep_leftovers()
@@ -1699,14 +2325,17 @@ async fn scan_deep_leftovers(
     .await
     .map_err(ipc_error)?;
     if let Ok(ref groups) = res {
-        scanned.record_groups(groups);
+        scanned.replace_groups(groups);
     }
     trim_process_working_set();
     res
 }
 
 #[tauri::command]
-#[allow(non_snake_case)]
+#[allow(
+    non_snake_case,
+    reason = "Keep camelCase IPC aliases alongside snake_case arguments"
+)]
 async fn clean_leftovers_safe(
     app: AppHandle,
     paths: Vec<String>,
@@ -1716,7 +2345,7 @@ async fn clean_leftovers_safe(
     let _operation = begin_operation(&app, "disposal");
     let journal = get_journal(&app)?;
     let incl_reg = include_registry.or(includeRegistry).unwrap_or(true);
-    let scanned = app.state::<LeftoverScanRegistry>().inner().clone();
+    let scanned = app.state::<LeftoverScanRegistry>();
     let (known, unknown) = scanned.partition(&paths);
     if !unknown.is_empty() {
         log::warn!(
@@ -1739,7 +2368,7 @@ async fn clean_leftovers_safe(
     .await
     .map_err(ipc_error)?;
     if let Ok(ref summary) = res {
-        let failed_trash = app.state::<FailedTrashRegistry>().inner().clone();
+        let failed_trash = app.state::<FailedTrashRegistry>();
         for refused in &summary.refused_by_trash {
             failed_trash.record_item(refused);
         }
@@ -1751,7 +2380,10 @@ async fn clean_leftovers_safe(
 }
 
 #[tauri::command]
-#[allow(non_snake_case)]
+#[allow(
+    non_snake_case,
+    reason = "Keep camelCase IPC aliases alongside snake_case arguments"
+)]
 async fn terminate_app_processes(
     app_id: Option<String>,
     appId: Option<String>,
@@ -1774,7 +2406,10 @@ fn stop_waiting_for_uninstaller(stop: State<'_, UninstallStop>) {
 }
 
 #[tauri::command]
-#[allow(non_snake_case)]
+#[allow(
+    non_snake_case,
+    reason = "Keep camelCase IPC aliases alongside snake_case arguments"
+)]
 async fn uninstall_and_scan(
     app: AppHandle,
     app_id: Option<String>,
@@ -1783,11 +2418,11 @@ async fn uninstall_and_scan(
     let target = app_id
         .or(appId)
         .ok_or_else(|| "Missing app id".to_string())?;
-    let scanned = app.state::<LeftoverScanRegistry>().inner().clone();
-    let stop = app.state::<UninstallStop>().inner().clone();
-    stop.0.store(false, std::sync::atomic::Ordering::SeqCst);
-    let emitter = app.clone();
-    let res = tauri::async_runtime::spawn_blocking(move || {
+    let scanned = app.state::<LeftoverScanRegistry>();
+    app.state::<UninstallStop>()
+        .0
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let res = spawn_with_app(&app, move |app| {
         // Each step goes to the UI, so it can say what the wait is for.
         let last_stage = std::sync::Mutex::new(None);
         let progress = |p: freemydisk_core::applications::UninstallProgress| {
@@ -1798,7 +2433,7 @@ async fn uninstall_and_scan(
                     *last = Some(p.stage);
                 }
             }
-            let _ = emitter.emit(
+            let _ = app.emit(
                 "uninstall-progress",
                 serde_json::json!({
                     "appId": target,
@@ -1809,7 +2444,11 @@ async fn uninstall_and_scan(
                 }),
             );
         };
-        ApplicationService::new().uninstall_and_scan(&target, &stop.0, &progress)
+        ApplicationService::new().uninstall_and_scan(
+            &target,
+            &app.state::<UninstallStop>().0,
+            &progress,
+        )
     })
     .await
     .map_err(ipc_error)?;
@@ -1820,6 +2459,457 @@ async fn uninstall_and_scan(
     {
         scanned.record_groups(std::slice::from_ref(group));
     }
+    res
+}
+
+#[tauri::command]
+async fn scan_superseded_drivers() -> freemydisk_core::system_maintenance::DriverScanReport {
+    tauri::async_runtime::spawn_blocking(
+        freemydisk_core::system_maintenance::scan_superseded_drivers,
+    )
+    .await
+    .unwrap_or_default()
+}
+
+#[tauri::command]
+async fn prune_superseded_drivers_cmd(
+    published_names: Vec<String>,
+) -> freemydisk_core::system_maintenance::DriverPruneResult {
+    tauri::async_runtime::spawn_blocking(move || {
+        freemydisk_core::system_maintenance::prune_superseded_drivers(&published_names)
+    })
+    .await
+    .unwrap_or_default()
+}
+
+#[tauri::command]
+async fn scan_squirrel_old_versions_cmd(
+) -> Vec<freemydisk_core::cleanup::cleaners::squirrel::SquirrelOldVersion> {
+    tauri::async_runtime::spawn_blocking(
+        freemydisk_core::cleanup::cleaners::squirrel::scan_squirrel_old_versions,
+    )
+    .await
+    .unwrap_or_default()
+}
+
+#[tauri::command]
+async fn clean_squirrel_old_versions_cmd(
+    paths: Vec<String>,
+) -> freemydisk_core::cleanup::cleaners::squirrel::SquirrelCleanResult {
+    tauri::async_runtime::spawn_blocking(move || {
+        freemydisk_core::cleanup::cleaners::squirrel::clean_squirrel_old_versions(&paths)
+    })
+    .await
+    .unwrap_or_default()
+}
+
+#[cfg(target_os = "windows")]
+#[tauri::command]
+async fn scan_windows_audit(
+    app: AppHandle,
+) -> Result<freemydisk_core::storage::review::windows_audit::WindowsAudit, String> {
+    let operation = begin_exclusive_operation(&app, "windows_audit");
+    let cancel = operation.token();
+    spawn_with_app(&app, move |app| {
+        use freemydisk_core::storage::review::windows_audit;
+        let mut inspected = 0;
+        let progress = |path: &str, percent: u8, items_scanned: u64| {
+            let _ = app.emit(
+                "scan-progress",
+                AppScanProgress {
+                    scan_type: "windows_audit".into(),
+                    stage: String::new(),
+                    percent,
+                    items_scanned,
+                    current_path: path.to_owned(),
+                    bytes_found: 0,
+                    is_complete: percent == 100,
+                },
+            );
+        };
+        let report = windows_audit::scan_with_progress(&cancel, |path, state| {
+            inspected = state.inspected;
+            if !cancel.is_cancelled() {
+                progress(path, state.percent, inspected);
+            }
+        })
+        .map_err(ipc_error)?;
+        operation.publish(|| {
+            app.state::<ReviewTargets>()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .publish_windows(&report);
+            progress("", 100, inspected);
+        })?;
+        Ok(report)
+    })
+    .await
+    .map_err(ipc_error)?
+}
+
+#[cfg(target_os = "windows")]
+#[tauri::command]
+async fn scan_volume_caches() -> Vec<freemydisk_platform::windows::disk_cleanup::VolumeCacheEstimate>
+{
+    tauri::async_runtime::spawn_blocking(|| {
+        freemydisk_platform::windows::disk_cleanup::VolumeCacheKind::ALL
+            .into_iter()
+            .filter_map(|k| {
+                freemydisk_platform::windows::disk_cleanup::volume_cache_estimate(k).ok()
+            })
+            .collect()
+    })
+    .await
+    .unwrap_or_default()
+}
+
+#[tauri::command]
+async fn scan_profile_audit(
+    app: AppHandle,
+    projects: Vec<PathBuf>,
+) -> Result<freemydisk_core::storage::profile_audit::Report, String> {
+    use freemydisk_core::storage::profile_audit::{self, Kind, Signal};
+    let operation = begin_exclusive_operation(&app, "profile_audit");
+    let cancel = operation.token();
+    let data = app.path().app_data_dir().map_err(ipc_error)?;
+    spawn_with_app(&app, move |app| {
+        let home = profile_audit::user_root().map_err(ipc_error)?;
+        let mut report = profile_audit::scan(&home, &projects, &cancel, |path, files, bytes| {
+            if cancel.is_cancelled() {
+                return;
+            }
+            let _ = app.emit(
+                "scan-progress",
+                AppScanProgress {
+                    scan_type: "profile_audit".into(),
+                    stage: String::new(),
+                    percent: (1 + files.saturating_mul(95) / files.saturating_add(200_000)) as u8,
+                    items_scanned: files,
+                    current_path: path.to_string_lossy().into_owned(),
+                    bytes_found: bytes,
+                    is_complete: false,
+                },
+            );
+        })
+        .map_err(ipc_error)?;
+        operation.publish(|| {
+            let pins = app.state::<PinnedToolchains>();
+            let mut names = pins.0.lock().unwrap_or_else(|e| e.into_inner());
+            for item in &report.items {
+                if item.kind == Kind::Rust && item.signals.contains(&Signal::ProjectPin) {
+                    if let Some(name) = item.path.file_name() {
+                        names.insert(name.to_string_lossy().into_owned());
+                    }
+                }
+            }
+            drop(names);
+            if let Err(error) = report.compare_and_save(&data.join("profile-audit.sqlite"), &cancel)
+            {
+                log::warn!("Unable to save profile audit history: {error}");
+            }
+            app.state::<ReviewTargets>()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .publish_profiles(&report);
+            let _ = app.emit(
+                "scan-progress",
+                AppScanProgress {
+                    scan_type: "profile_audit".into(),
+                    stage: String::new(),
+                    percent: 100,
+                    items_scanned: report.inspected_entries,
+                    current_path: home.to_string_lossy().into_owned(),
+                    bytes_found: report.profiles.values().map(|p| p.bytes).sum(),
+                    is_complete: true,
+                },
+            );
+        })?;
+        Ok(report)
+    })
+    .await
+    .map_err(ipc_error)?
+}
+
+#[tauri::command]
+async fn scan_space_review(
+    app: AppHandle,
+    root: String,
+) -> Result<freemydisk_core::storage::review::SpaceReview, String> {
+    let operation = begin_exclusive_operation(&app, "space_review");
+    let cancel = operation.token();
+    let result = spawn_with_app(&app, move |app| {
+        let requested = freemydisk_core::shared::paths::to_platform_separators(&root);
+        let path = PathBuf::from(&requested);
+        if !path.is_absolute()
+            || path
+                .components()
+                .any(|c| c == std::path::Component::ParentDir)
+        {
+            return Err("Expected an absolute local path without '..'".into());
+        }
+        let volume = StorageAnalyzer::list_volumes(&get_platform())
+            .into_iter()
+            .find(|v| {
+                requested
+                    .get(..v.mount_point.len())
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(&v.mount_point))
+            })
+            .ok_or_else(|| "Drive unavailable".to_string())?;
+        let used = volume
+            .total_bytes
+            .saturating_sub(volume.available_bytes)
+            .max(1);
+        let root = path;
+        let mut report =
+            freemydisk_core::storage::review::review_space(&root, &cancel, |path, files, bytes| {
+                if cancel.is_cancelled() {
+                    return;
+                }
+                let _ = app.emit(
+                    "scan-progress",
+                    AppScanProgress {
+                        scan_type: "space_review".into(),
+                        stage: "".into(),
+                        percent: (bytes.saturating_mul(100) / used).clamp(1, 99) as u8,
+                        items_scanned: files,
+                        current_path: path.to_string_lossy().into_owned(),
+                        bytes_found: bytes,
+                        is_complete: false,
+                    },
+                );
+            })
+            .map_err(ipc_error)?;
+        if root
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&volume.mount_point)
+            && !volume.is_removable
+        {
+            let current = StorageAnalyzer::list_volumes(&get_platform())
+                .into_iter()
+                .find(|v| {
+                    v.mount_point == volume.mount_point
+                        && v.volume_name == volume.volume_name
+                        && v.total_bytes == volume.total_bytes
+                        && v.file_system == volume.file_system
+                });
+            if let (Some(drive), Ok(data)) = (current, app.path().app_data_dir()) {
+                if let Err(err) =
+                    report.track_volume(&data.join("drive-trends.sqlite"), &drive, &cancel)
+                {
+                    log::warn!("Drive history unavailable: {err}");
+                }
+            }
+        }
+        Ok::<_, String>(report)
+    })
+    .await
+    .map_err(ipc_error)??;
+    operation.publish(|| {
+        app.state::<ReviewTargets>()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .publish_drive(&result);
+        let registry = app.state::<ReviewedWorktrees>();
+        let mut trees = registry.0.lock().unwrap_or_else(|e| e.into_inner());
+        trees.retain(|p| !p.starts_with(&result.root));
+        trees.extend(
+            result
+                .items
+                .iter()
+                .filter(|r| r.kind == "worktree")
+                .map(|r| r.path.to_owned()),
+        );
+        let _ = app.emit(
+            "scan-progress",
+            AppScanProgress {
+                scan_type: "space_review".into(),
+                stage: String::new(),
+                percent: 100,
+                items_scanned: result.files,
+                current_path: result.root.to_string_lossy().into_owned(),
+                bytes_found: result.logical_bytes,
+                is_complete: true,
+            },
+        );
+    })?;
+    Ok(result)
+}
+
+#[tauri::command]
+async fn inspect_recommendation(
+    app: AppHandle,
+    source: String,
+    path: PathBuf,
+    days: u64,
+) -> Result<decision::Evidence, String> {
+    let target = app
+        .state::<ReviewTargets>()
+        .lock()
+        .map_err(ipc_error)?
+        .lookup(&path, &source)
+        .ok_or_else(|| "Refresh the source report before inspection".to_owned())?;
+    let operation = begin_exclusive_operation(&app, "recommendation");
+    let cancel = operation.token();
+    spawn_with_app(&app, move |app| {
+        let _guard = freemydisk_platform::io_priority::BackgroundExecutionGuard::enter();
+        let progress = |step: u8, files: u64| {
+            let _ = app.emit(
+                "scan-progress",
+                AppScanProgress {
+                    scan_type: "recommendation".into(),
+                    stage: String::new(),
+                    percent: match step {
+                        1 => 10,
+                        2 => 45,
+                        3 => 65,
+                        _ => 100,
+                    },
+                    items_scanned: files,
+                    current_path: path.to_string_lossy().into_owned(),
+                    bytes_found: 0,
+                    is_complete: step == 4,
+                },
+            );
+        };
+        let report = decision::inspect(&target, days, &cancel, progress).map_err(ipc_error)?;
+        operation.publish(|| progress(4, report.files))?;
+        Ok(report)
+    })
+    .await
+    .map_err(ipc_error)?
+}
+
+#[tauri::command]
+async fn check_reviewed_worktree(
+    app: AppHandle,
+    path: String,
+) -> Result<freemydisk_core::storage::review::IndexReview, String> {
+    let path = PathBuf::from(path);
+    if !app
+        .state::<ReviewedWorktrees>()
+        .0
+        .lock()
+        .map_err(ipc_error)?
+        .contains(&path)
+    {
+        return Err("Scan the drive again before checking this worktree".into());
+    }
+    let operation = begin_exclusive_operation(&app, "space_review");
+    let cancel = operation.token();
+    tauri::async_runtime::spawn_blocking(move || {
+        freemydisk_core::storage::review::inspect_index(&path, &cancel).map_err(ipc_error)
+    })
+    .await
+    .map_err(ipc_error)?
+}
+
+#[tauri::command]
+async fn scan_package_duplicates(
+    app: AppHandle,
+    ops: State<'_, OperationRegistry>,
+    roots: Vec<String>,
+) -> Result<freemydisk_core::storage::package_duplicates::PackageDuplicateReport, String> {
+    let operation = ops.begin_exclusive("package_duplicates");
+    let cancel = operation.token();
+
+    let _ = app.emit(
+        "scan-progress",
+        AppScanProgress {
+            scan_type: "package_duplicates".to_string(),
+            stage: "Поиск дублей глобальных кэшей и пакетов...".to_string(),
+            percent: 2,
+            items_scanned: 0,
+            current_path: roots.first().cloned().unwrap_or_default(),
+            bytes_found: 0,
+            is_complete: false,
+        },
+    );
+
+    let (report, selection) = spawn_with_app(&app, move |app| {
+        let paths: Vec<std::path::PathBuf> = roots
+            .into_iter()
+            .filter(|s| !s.trim().is_empty())
+            .map(std::path::PathBuf::from)
+            .collect();
+        let mut report =
+            freemydisk_core::storage::package_duplicates::scan_package_duplicates_with_progress(
+                &paths,
+                &cancel,
+                |prog| {
+                    if cancel.is_cancelled() {
+                        return;
+                    }
+                    let _ = app.emit(
+                        "scan-progress",
+                        AppScanProgress {
+                            scan_type: "package_duplicates".to_string(),
+                            stage: prog.stage,
+                            percent: prog.percent,
+                            items_scanned: prog.items_scanned,
+                            current_path: prog.current_path.to_string_lossy().to_string(),
+                            bytes_found: prog.bytes_found,
+                            is_complete: false,
+                        },
+                    );
+                },
+            );
+        let selection = freemydisk_core::storage::package_duplicates::PackageSelection::from_report(
+            &mut report,
+            &get_platform(),
+        );
+        (report, selection)
+    })
+    .await
+    .map_err(ipc_error)?;
+    operation.publish(|| {
+        *app.state::<PackageRegistry>()
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = selection;
+        let _ = app.emit(
+            "scan-progress",
+            AppScanProgress {
+                scan_type: "package_duplicates".to_string(),
+                stage: "Поиск дублей пакетов завершён".to_string(),
+                percent: 100,
+                items_scanned: (report.global_cache_groups.len()
+                    + report.project_package_groups.len()) as u64,
+                current_path: String::new(),
+                bytes_found: report
+                    .total_global_wasted_bytes
+                    .saturating_add(report.total_project_reclaimable_bytes),
+                is_complete: true,
+            },
+        );
+    })?;
+    trim_process_working_set();
+    Ok(report)
+}
+
+#[tauri::command]
+async fn clean_duplicate_package_paths(
+    app: AppHandle,
+    paths: Vec<String>,
+) -> Result<freemydisk_core::storage::package_duplicates::PackageCleanResult, String> {
+    let operation = begin_operation(&app, "disposal");
+    let cancel = operation.token();
+    let journal = get_journal(&app)?;
+    let lock_dir = get_lock_dir(&app)?;
+    let mut selection = std::mem::take(
+        &mut *app
+            .state::<PackageRegistry>()
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()),
+    );
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        selection
+            .clean_duplicate_package_paths(&paths, &get_platform(), &journal, &lock_dir, &cancel)
+            .map_err(ipc_error)
+    })
+    .await
+    .map_err(ipc_error)?;
+    trim_process_working_set();
     res
 }
 
@@ -1841,7 +2931,10 @@ async fn execute_maintenance_task(task_id: String) -> MaintenanceResult {
 }
 
 #[tauri::command]
-#[allow(non_snake_case)]
+#[allow(
+    non_snake_case,
+    reason = "Keep camelCase IPC aliases alongside snake_case arguments"
+)]
 async fn run_maintenance_task(
     task_id: Option<String>,
     taskId: Option<String>,
@@ -1879,8 +2972,7 @@ async fn execute_emergency_rescue(
     let cancel = operation.token();
     let journal = get_journal(&app)?;
     let lock_dir = get_lock_dir(&app)?;
-    let emitter = app.clone();
-    let res = tauri::async_runtime::spawn_blocking(move || {
+    let res = spawn_with_app(&app, move |app| {
         let _bg_guard = freemydisk_platform::io_priority::BackgroundExecutionGuard::enter();
         let platform = get_platform();
         let ctx = rescue::RescueContext {
@@ -1895,7 +2987,7 @@ async fn execute_emergency_rescue(
         let report = rescue::run_emergency_rescue(engine.rules(), &ctx, |p| {
             let base = ((p.step_index - 1) * 100) / p.total_steps.max(1);
             let percent = if p.is_complete { 100 } else { base.max(1) };
-            let _ = emitter.emit(
+            let _ = app.emit(
                 "scan-progress",
                 AppScanProgress {
                     scan_type: "rescue".to_string(),
@@ -1951,14 +3043,16 @@ pub struct QuickCleanRequirements {
 /// Tells the Dashboard which parts of the last cleanup scan need administrator
 /// rights, so one-click cleaning only counts what it can actually remove.
 #[tauri::command]
-#[allow(non_snake_case)]
+#[allow(
+    non_snake_case,
+    reason = "Keep camelCase IPC aliases alongside snake_case arguments"
+)]
 async fn get_quick_clean_requirements(
     app: AppHandle,
     rule_ids: Option<Vec<String>>,
     ruleIds: Option<Vec<String>>,
 ) -> Result<QuickCleanRequirements, String> {
     let ids = rule_ids.or(ruleIds).unwrap_or_default();
-    let scan_cache = app.state::<RuleScanCache>().inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let is_elevated = is_app_elevated();
         if is_elevated {
@@ -1967,27 +3061,33 @@ async fn get_quick_clean_requirements(
                 rules: Vec::new(),
             };
         }
-        let mut by_rule: std::collections::BTreeMap<String, (u64, usize)> = Default::default();
-        for c in scan_cache.peek(&ids) {
-            if freemydisk_core::system_maintenance::rescue::path_requires_admin(&c.path) {
-                let entry = by_rule.entry(c.rule_id).or_default();
-                entry.0 += c.size_bytes;
-                entry.1 += 1;
-            }
-        }
-        QuickCleanRequirements {
-            is_elevated,
-            rules: by_rule
-                .into_iter()
-                .map(
-                    |(rule_id, (admin_bytes, admin_items))| RuleAdminRequirement {
-                        rule_id,
-                        admin_bytes,
-                        admin_items,
-                    },
-                )
-                .collect(),
-        }
+
+        let needs_admin =
+            |path: &Path| freemydisk_core::system_maintenance::rescue::path_requires_admin(path);
+        let rules = app
+            .state::<RuleScanCache>()
+            .with_candidates(&ids, |candidates| {
+                let mut by_rule: std::collections::BTreeMap<&str, (u64, usize)> =
+                    Default::default();
+                for c in candidates {
+                    if needs_admin(&c.path) {
+                        let entry = by_rule.entry(&c.rule_id).or_default();
+                        entry.0 += c.size_bytes;
+                        entry.1 += 1;
+                    }
+                }
+                by_rule
+                    .into_iter()
+                    .map(
+                        |(rule_id, (admin_bytes, admin_items))| RuleAdminRequirement {
+                            rule_id: rule_id.to_owned(),
+                            admin_bytes,
+                            admin_items,
+                        },
+                    )
+                    .collect()
+            });
+        QuickCleanRequirements { is_elevated, rules }
     })
     .await
     .map_err(ipc_error)
@@ -2006,7 +3106,10 @@ pub struct CleanupSelectionTotal {
 /// not elevated, items that need administrator rights are left out, as the
 /// cleanup itself does.
 #[tauri::command]
-#[allow(non_snake_case)]
+#[allow(
+    non_snake_case,
+    reason = "Keep camelCase IPC aliases alongside snake_case arguments"
+)]
 async fn get_cleanup_selection_total(
     app: AppHandle,
     rule_ids: Option<Vec<String>>,
@@ -2016,15 +3119,24 @@ async fn get_cleanup_selection_total(
 ) -> Result<CleanupSelectionTotal, String> {
     let ids = rule_ids.or(ruleIds).unwrap_or_default();
     let skip_admin = skip_admin_paths.or(skipAdminPaths).unwrap_or(false);
-    let scan_cache = app.state::<RuleScanCache>().inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let mut candidates = scan_cache.peek(&ids);
-        if skip_admin && !is_app_elevated() {
-            candidates.retain(|c| {
-                !freemydisk_core::system_maintenance::rescue::path_requires_admin(&c.path)
+        let skip_admin = skip_admin && !is_app_elevated();
+        let (bytes, items) = app
+            .state::<RuleScanCache>()
+            .with_candidates(&ids, |candidates| {
+                freemydisk_core::cleanup::plan::nested_free_total(
+                    candidates.into_iter().filter_map(|c| {
+                        if skip_admin
+                            && freemydisk_core::system_maintenance::rescue::path_requires_admin(
+                                &c.path,
+                            )
+                        {
+                            return None;
+                        }
+                        Some((c.path.as_path(), c.size_bytes))
+                    }),
+                )
             });
-        }
-        let (bytes, items) = freemydisk_core::cleanup::plan::deduped_candidate_total(&candidates);
         CleanupSelectionTotal { bytes, items }
     })
     .await
@@ -2038,7 +3150,10 @@ pub struct RecycleBinStatus {
 }
 
 #[tauri::command]
-#[allow(non_snake_case)]
+#[allow(
+    non_snake_case,
+    reason = "Keep camelCase IPC aliases alongside snake_case arguments"
+)]
 async fn get_recycle_bin_status(
     drive: Option<String>,
     drivePath: Option<String>,
@@ -2070,7 +3185,10 @@ async fn get_recycle_bin_status(
 }
 
 #[tauri::command]
-#[allow(non_snake_case)]
+#[allow(
+    non_snake_case,
+    reason = "Keep camelCase IPC aliases alongside snake_case arguments"
+)]
 async fn empty_recycle_bin(
     app: tauri::AppHandle,
     drive: Option<String>,
@@ -2194,9 +3312,8 @@ async fn empty_recycle_bin_elevated(app: AppHandle) -> Result<RecycleBinContents
 #[tauri::command]
 async fn scan_privacy_data(app: tauri::AppHandle) -> Result<PrivacyScanResult, String> {
     let res = tauri::async_runtime::spawn_blocking(move || {
-        let app_clone = app.clone();
         PrivacyService::new().scan_privacy_items_with_progress(move |progress| {
-            let _ = app_clone.emit("scan-progress", progress);
+            let _ = app.emit("scan-progress", progress);
         })
     })
     .await
@@ -2206,7 +3323,10 @@ async fn scan_privacy_data(app: tauri::AppHandle) -> Result<PrivacyScanResult, S
 }
 
 #[tauri::command]
-#[allow(non_snake_case)]
+#[allow(
+    non_snake_case,
+    reason = "Keep camelCase IPC aliases alongside snake_case arguments"
+)]
 async fn clean_privacy_data(
     app: tauri::AppHandle,
     item_ids: Option<Vec<String>>,
@@ -2217,9 +3337,8 @@ async fn clean_privacy_data(
     let ids = item_ids.or(itemIds).unwrap_or_default();
     let domains = whitelist_domains.or(whitelistDomains).unwrap_or_default();
     let res = tauri::async_runtime::spawn_blocking(move || {
-        let app_clone = app.clone();
         PrivacyService::new().clean_privacy_items_with_progress(&ids, &domains, move |progress| {
-            let _ = app_clone.emit("scan-progress", progress);
+            let _ = app.emit("scan-progress", progress);
         })
     })
     .await
@@ -2271,14 +3390,14 @@ fn get_optimization_overview() -> Result<OptimizationOverview, String> {
 }
 
 #[tauri::command]
-async fn toggle_hibernation(enable: bool) -> Result<(), String> {
+async fn toggle_hibernation(enable: freemydisk_platform::SettingState) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || OptimizationService::new().set_hibernation(enable))
         .await
         .map_err(ipc_error)?
 }
 
 #[tauri::command]
-async fn toggle_storage_sense(enable: bool) -> Result<(), String> {
+async fn toggle_storage_sense(enable: freemydisk_platform::SettingState) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         OptimizationService::new().set_storage_sense(enable)
     })
@@ -2294,11 +3413,14 @@ async fn clean_delivery_cache() -> Result<u64, String> {
 }
 
 #[tauri::command]
-#[allow(non_snake_case)]
+#[allow(
+    non_snake_case,
+    reason = "Keep camelCase IPC aliases alongside snake_case arguments"
+)]
 async fn set_explorer_setting(
     setting_key: Option<String>,
     settingKey: Option<String>,
-    enable: bool,
+    enable: freemydisk_platform::SettingState,
 ) -> Result<(), String> {
     let key = setting_key
         .or(settingKey)
@@ -2330,7 +3452,7 @@ async fn clean_ai_model(app: AppHandle, path: String) -> Result<DisposalItemResu
     let _operation = begin_operation(&app, "disposal");
     let journal = get_journal(&app)?;
     let lock_dir = get_lock_dir(&app)?;
-    let failed_trash = app.state::<FailedTrashRegistry>().inner().clone();
+    let failed_trash = app.state::<FailedTrashRegistry>();
     let res = tauri::async_runtime::spawn_blocking(move || {
         let platform = get_platform();
         AiModelAnalyzer::clean_model(&path, &platform, &journal, &lock_dir).map_err(ipc_error)
@@ -2355,7 +3477,27 @@ async fn scan_rust_toolchains() -> Result<RustToolchainScanResult, String> {
 }
 
 #[tauri::command]
-async fn clean_rust_toolchain(toolchain: String, force: Option<bool>) -> Result<u64, String> {
+async fn clean_rust_toolchain(
+    toolchain: String,
+    force: Option<bool>,
+    pins: State<'_, PinnedToolchains>,
+) -> Result<u64, String> {
+    let name = Path::new(&toolchain)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    if pins
+        .0
+        .lock()
+        .map_err(ipc_error)?
+        .iter()
+        .any(|v| v.eq_ignore_ascii_case(name))
+    {
+        return Err(
+            "Toolchain referenced by a project in this session. Review its version pin first."
+                .into(),
+        );
+    }
     tauri::async_runtime::spawn_blocking(move || {
         let platform = get_platform();
         let force_active = force.unwrap_or(false);
@@ -2385,66 +3527,9 @@ async fn clean_conda_cache() -> Result<u64, String> {
     .map_err(ipc_error)?
 }
 
-/// Hides the window, cancels running scans and disposals, waits for them to stop
-/// at an item boundary, flushes the journal and exits.
-fn shut_down_gracefully(app: &AppHandle) {
-    static SHUTTING_DOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if SHUTTING_DOWN.swap(true, std::sync::atomic::Ordering::SeqCst) {
-        return;
-    }
-
-    for window in app.webview_windows().values() {
-        let _ = window.hide();
-    }
-    let ops = app.state::<OperationRegistry>().inner().clone();
-    ops.cancel(None);
-
-    let app = app.clone();
-    std::thread::spawn(move || {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-        while ops.active_count() > 0 && std::time::Instant::now() < deadline {
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-        if let Ok(journal) = get_journal(&app) {
-            let _ = journal.checkpoint_wal();
-        }
-        app.exit(0);
-    });
-}
-
 pub fn run() {
     // 0. Install Global Panic Hook for Crash Recovery and symbolicated diagnostics (§12.1)
-    let default_hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |panic_info| {
-        let backtrace = std::backtrace::Backtrace::force_capture();
-        let payload = if let Some(s) = panic_info.payload().downcast_ref::<&str>() {
-            s.to_string()
-        } else if let Some(s) = panic_info.payload().downcast_ref::<String>() {
-            s.clone()
-        } else {
-            "Unknown panic".to_string()
-        };
-        let location = panic_info
-            .location()
-            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
-            .unwrap_or_else(|| "unknown location".to_string());
-
-        // 1. Emergency flush of the WAL journal the app is actually using
-        if let Some(journal) = PANIC_JOURNAL.get() {
-            let _ = journal.emergency_flush();
-        }
-
-        // 2. Save structured symbolicated crash dump report to %LOCALAPPDATA%\FreeMyDisk\crash_reports
-        let report = freemydisk_core::filesystem::crash_report::CrashDumpReport::new(
-            payload,
-            location,
-            format!("{:#?}", backtrace),
-        );
-        let _ = report.save_to_disk();
-
-        default_hook(panic_info);
-    }));
-
+    runtime::install_panic_hook();
     // 1. Cap worker threads (1..=4) to prevent CPU starvation and thread stack bloat on low-spec/4GB machines
     freemydisk_core::init_performance_profile();
 
@@ -2463,9 +3548,18 @@ pub fn run() {
         );
     }
 
-    tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+    let initial_analyze_path = freemydisk_core::optimization::parse_analyze_arg(std::env::args());
+
+    if let Err(error) = tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            if let Some(target_path) = freemydisk_core::optimization::parse_analyze_arg(&args) {
+                if let Ok(mut slot) = app.state::<PendingAnalyzePath>().0.lock() {
+                    *slot = Some(target_path.clone());
+                }
+                let _ = app.emit("diskspace-open-analyze", target_path);
+            }
             if let Some(window) = app.get_webview_window("main") {
+                let _ = window.unminimize();
                 let _ = window.show();
                 let _ = window.set_focus();
             }
@@ -2492,7 +3586,7 @@ pub fn run() {
                 });
             match &journal {
                 Ok(j) => {
-                    let _ = PANIC_JOURNAL.set(j.clone());
+                    runtime::register_journal(j);
                 }
                 Err(e) => log::error!("Crash recovery journal unavailable: {}", e),
             }
@@ -2520,40 +3614,10 @@ pub fn run() {
                     Err(e) => log::warn!("Could not settle staged copies: {}", e),
                 }
             }
-            if let Some(window) = app.get_webview_window("main") {
-                if let Some(icon) = app.default_window_icon() {
-                    let _ = window.set_icon(icon.clone());
-                }
-                let _ = window.show();
-                let _ = window.set_focus();
-
-                // Close stops running work cleanly; blur trims the working set.
-                let handle = app.handle().clone();
-                window.on_window_event(move |event| match event {
-                    tauri::WindowEvent::CloseRequested { api, .. } => {
-                        api.prevent_close();
-                        shut_down_gracefully(&handle);
-                    }
-                    tauri::WindowEvent::Focused(false) => {
-                        trim_process_working_set();
-                    }
-                    _ => {}
-                });
-
-                // Spawn periodic background working-set trimmer every 60s
-                std::thread::spawn(|| loop {
-                    std::thread::sleep(std::time::Duration::from_secs(60));
-                    trim_process_working_set();
-                });
-
-                // Initial working-set trim 3 seconds after startup once UI has loaded
-                std::thread::spawn(|| {
-                    std::thread::sleep(std::time::Duration::from_secs(3));
-                    trim_process_working_set();
-                });
-            }
+            runtime::setup_window(app.handle());
             Ok(())
         })
+        .manage(PendingAnalyzePath(Mutex::new(initial_analyze_path)))
         .manage(OperationRegistry::default())
         .manage(RuleScanCache::default())
         .manage(FailedTrashRegistry::default())
@@ -2561,10 +3625,50 @@ pub fn run() {
         .manage(UninstallStop::default())
         .manage(LargeFileScanRegistry::default())
         .manage(ArtifactScanRegistry::default())
+        .manage(ReviewedWorktrees::default())
+        .manage(ReviewTargets::default())
+        .manage(PinnedToolchains::default())
+        .manage(PackageRegistry::default())
         .invoke_handler(tauri::generate_handler![
             trim_process_memory,
+            take_pending_analyze_path_cmd,
+            list_space_snapshots_cmd,
+            compare_space_snapshots_cmd,
+            delete_space_snapshot_cmd,
+            get_system_tweaks_overview_cmd,
+            set_system_tweak_cmd,
+            undo_all_system_tweaks_cmd,
+            get_explorer_menu_status_cmd,
+            set_explorer_menu_enabled_cmd,
             get_virtualization_overview,
             compact_wsl_distribution,
+            move_wsl_distribution,
+            scan_relocatable_caches,
+            relocate_cache_to_drive,
+            list_dev_orphans_cmd,
+            list_tcp_dev_ports_cmd,
+            terminate_dev_pids_cmd,
+            list_windows_services_cmd,
+            act_windows_service_cmd,
+            read_memory_pressure_cmd,
+            release_ram_working_sets_cmd,
+            reclaim_wsl_page_cache_cmd,
+            get_responsiveness_overview_cmd,
+            apply_responsiveness_tweak_cmd,
+            undo_responsiveness_entry_cmd,
+            get_boot_optimizer_overview_cmd,
+            delay_startup_item_cmd,
+            toggle_store_startup_task_cmd,
+            toggle_third_party_sched_task_cmd,
+            set_service_delayed_mode_cmd,
+            undo_boot_change_cmd,
+            scan_orphan_registry_entries_cmd,
+            clean_orphan_registry_entries_cmd,
+            scan_security_checks_cmd,
+            fix_security_check_cmd,
+            load_care_undo_cmd,
+            undo_care_entry_cmd,
+            scan_drive_health_cmd,
             docker_prune,
             get_recovery_status,
             acknowledge_recovery_banner,
@@ -2597,6 +3701,20 @@ pub fn run() {
             stop_waiting_for_uninstaller,
             launch_uninstaller,
             get_maintenance_tasks,
+            scan_space_review,
+            scan_profile_audit,
+            inspect_recommendation,
+            check_reviewed_worktree,
+            scan_package_duplicates,
+            clean_duplicate_package_paths,
+            scan_superseded_drivers,
+            prune_superseded_drivers_cmd,
+            scan_squirrel_old_versions_cmd,
+            clean_squirrel_old_versions_cmd,
+            #[cfg(target_os = "windows")]
+            scan_windows_audit,
+            #[cfg(target_os = "windows")]
+            scan_volume_caches,
             execute_emergency_rescue,
             get_recycle_bin_contents,
             empty_recycle_bin_elevated,
@@ -2628,10 +3746,15 @@ pub fn run() {
             clean_rust_toolchain,
             scan_conda_cache,
             clean_conda_cache,
+            get_active_operations,
             remediate_interrupted_session,
         ])
         .run(tauri::generate_context!())
-        .expect("error while running FreeMyDisk application");
+    {
+        log::error!("DiskSpace startup failed: {error}");
+        eprintln!("DiskSpace startup failed: {error}");
+        std::process::exit(1);
+    }
 }
 
 #[cfg(test)]
@@ -2647,7 +3770,7 @@ mod scanned_path_tests {
         std::fs::write(&found, b"x").unwrap();
 
         let set = ScannedPathSet::default();
-        set.record(std::iter::once(found.as_path()));
+        set.replace(std::iter::once(found.as_path()));
 
         // Same file, different spelling: accepted. Anything else: rejected.
         let other_spelling = found.to_string_lossy().to_uppercase();
@@ -2686,6 +3809,29 @@ mod scanned_path_tests {
             (1, 1)
         );
         assert_eq!(summary.results[0].route_used, "rejected");
+
+        let _ = std::fs::remove_dir_all(Path::new(&dir));
+    }
+
+    #[test]
+    fn a_new_scan_replaces_paths_of_an_earlier_scan() {
+        let dir = std::env::temp_dir().join(format!("fmd_scanned_replace_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = dir.join("first.bin");
+        let second = dir.join("second.bin");
+        std::fs::write(&first, b"x").unwrap();
+        std::fs::write(&second, b"y").unwrap();
+
+        let set = ScannedPathSet::default();
+        set.replace(std::iter::once(first.as_path()));
+        set.replace(std::iter::once(second.as_path()));
+
+        let (known, unknown) = set.partition(vec![
+            first.to_string_lossy().to_string(),
+            second.to_string_lossy().to_string(),
+        ]);
+        assert_eq!(known, vec![second.clone()]);
+        assert_eq!(unknown, vec![first.clone()]);
 
         let _ = std::fs::remove_dir_all(Path::new(&dir));
     }

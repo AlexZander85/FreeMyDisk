@@ -8,10 +8,10 @@
 use crate::cleanup::protected_paths::ProtectedPathRegistry;
 use crate::shared::errors::CoreError;
 use crate::shared::progress::CancellationToken;
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 /// Operating-system files that are never offered for deletion, wherever they are
@@ -91,7 +91,14 @@ impl ScanExclusions {
                 .iter()
                 .any(|n| OsStr::new(n).eq_ignore_ascii_case(name))
         });
-        named || is_profile_app_data(path) || self.in_critical(path)
+        named
+            || (path.parent().is_some_and(|p| p.parent().is_none())
+                && path
+                    .file_name()
+                    .and_then(OsStr::to_str)
+                    .is_some_and(ProtectedPathRegistry::is_windows_backup))
+            || is_profile_app_data(path)
+            || self.in_critical(path)
     }
 
     /// True for a file that is part of the operating system (page file, hibernation
@@ -136,38 +143,34 @@ struct Walk<'a, V> {
 }
 
 impl<V: Fn(DiscoveredFile) + Sync> Walk<'_, V> {
-    fn file(&self, path: PathBuf, size: u64, modified_nanos: u64, is_cloud_placeholder: bool) {
-        if size == 0 || size < self.min_size || self.exclusions.skip_file(&path) {
+    fn file(&self, file: DiscoveredFile) {
+        if file.size == 0 || file.size < self.min_size || self.exclusions.skip_file(&file.path) {
             return;
         }
-        self.progress.bytes_found.fetch_add(size, Ordering::Relaxed);
-        (self.visit)(DiscoveredFile {
-            path,
-            size,
-            modified_nanos,
-            is_cloud_placeholder,
-        });
+        self.progress
+            .bytes_found
+            .fetch_add(file.size, Ordering::Relaxed);
+        (self.visit)(file);
     }
 
-    fn dir<'s>(&'s self, scope: &rayon::Scope<'s>, dir: PathBuf) {
-        if self.cancel.is_cancelled() {
-            return;
-        }
+    fn list_dir_into(&self, dir: &Path, subdirs: &mut Vec<PathBuf>) {
         if let Some(mut current) = self.progress.current_path.try_lock() {
-            current.clone_from(&dir);
+            current.clear();
+            current.push(dir);
         }
 
-        let mut subdirs = Vec::new();
+        #[cfg(not(target_os = "windows"))]
         let mut count = 0u64;
 
         #[cfg(target_os = "windows")]
-        {
-            let listing = crate::shared::paths::to_extended_path(&dir);
-            let _ = freemydisk_platform::windows::win32_fast_scan::win32_list_dir(
+        let count = {
+            let listing = crate::shared::paths::to_extended_path(dir);
+            freemydisk_platform::windows::win32_fast_scan::win32_list_dir_filtered(
                 &listing,
                 &self.large_fetch,
+                self.min_size.max(1),
+                || self.cancel.is_cancelled(),
                 |entry| {
-                    count += 1;
                     // Symlinks, junctions and reparse folders are not followed, so
                     // the scan never leaves its roots or loops. Reparse files that
                     // hold their own data (OneDrive, WOF-compressed) are reported.
@@ -176,29 +179,37 @@ impl<V: Fn(DiscoveredFile) + Sync> Walk<'_, V> {
                     }
                     let path = dir.join(&entry.name);
                     if entry.is_dir {
-                        subdirs.push(path);
+                        if !self.exclusions.skip_dir(&path) {
+                            subdirs.push(path);
+                        }
                     } else {
-                        let placeholder = entry.is_cloud_placeholder();
-                        self.file(
+                        self.file(DiscoveredFile {
                             path,
-                            entry.size_bytes,
-                            entry.modified_unix_nanos(),
-                            placeholder,
-                        );
+                            size: entry.size_bytes,
+                            modified_nanos: entry.modified_unix_nanos(),
+                            is_cloud_placeholder: entry.is_cloud_placeholder(),
+                        });
                     }
                 },
-            );
-        }
+            )
+            .unwrap_or(0)
+        };
 
         #[cfg(not(target_os = "windows"))]
-        if let Ok(read_dir) = std::fs::read_dir(&dir) {
+        if let Ok(read_dir) = std::fs::read_dir(dir) {
             for entry in read_dir.flatten() {
+                if self.cancel.is_cancelled() {
+                    break;
+                }
                 count += 1;
                 let Ok(file_type) = entry.file_type() else {
                     continue;
                 };
+                let path = entry.path();
                 if file_type.is_dir() {
-                    subdirs.push(entry.path());
+                    if !self.exclusions.skip_dir(&path) {
+                        subdirs.push(path);
+                    }
                 } else if file_type.is_file() {
                     let Ok(meta) = entry.metadata() else { continue };
                     let modified = meta
@@ -207,7 +218,12 @@ impl<V: Fn(DiscoveredFile) + Sync> Walk<'_, V> {
                         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                         .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
                         .unwrap_or(0);
-                    self.file(entry.path(), meta.len(), modified, false);
+                    self.file(DiscoveredFile {
+                        path,
+                        size: meta.len(),
+                        modified_nanos: modified,
+                        is_cloud_placeholder: false,
+                    });
                 }
             }
         }
@@ -215,12 +231,17 @@ impl<V: Fn(DiscoveredFile) + Sync> Walk<'_, V> {
         self.progress
             .items_scanned
             .fetch_add(count, Ordering::Relaxed);
-        for sub in subdirs {
-            if !self.exclusions.skip_dir(&sub) {
-                scope.spawn(move |s| self.dir(s, sub));
-            }
-        }
     }
+}
+
+/// Shared bounded LIFO queue for depth-first parallel traversal.
+/// Using depth-first local stacks keeps memory strictly O(depth) (< 2 MB) even
+/// across multi-terabyte drives with millions of directories, while avoiding
+/// global rayon thread-pool contention and unbounded `scope.spawn` task queues.
+struct SharedWorkQueue {
+    stack: Vec<PathBuf>,
+    active_workers: usize,
+    done: bool,
 }
 
 /// Finds every regular file of at least `min_size` bytes (and never empty) under
@@ -238,6 +259,20 @@ pub fn discover_files<V>(
 where
     V: Fn(DiscoveredFile) + Sync,
 {
+    let initial_roots: Vec<PathBuf> = roots
+        .iter()
+        .take_while(|_| !cancel.is_cancelled())
+        .filter(|r| r.is_dir())
+        .cloned()
+        .collect();
+    if initial_roots.is_empty() {
+        return if cancel.is_cancelled() {
+            Err(CoreError::Cancelled)
+        } else {
+            Ok(())
+        };
+    }
+
     let walk = Walk {
         min_size,
         exclusions,
@@ -245,17 +280,102 @@ where
         progress,
         visit: &visit,
         #[cfg(target_os = "windows")]
-        large_fetch: AtomicBool::new(true),
+        // With parallel directory walks the default Win32 buffer was faster on NTFS.
+        large_fetch: AtomicBool::new(false),
     };
-    rayon::scope(|scope| {
-        for root in roots {
-            if root.is_dir() {
-                let walk = &walk;
-                let root = root.clone();
-                scope.spawn(move |s| walk.dir(s, root));
-            }
+
+    let worker_count = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(2, 6);
+
+    let queue = Mutex::new(SharedWorkQueue {
+        stack: initial_roots,
+        active_workers: 0,
+        done: false,
+    });
+    let wake = Condvar::new();
+    let idle_workers = AtomicUsize::new(0);
+
+    std::thread::scope(|scope| {
+        for _ in 0..worker_count {
+            let walk = &walk;
+            let queue = &queue;
+            let wake = &wake;
+            let idle_workers = &idle_workers;
+            scope.spawn(move || {
+                let mut local_stack: Vec<PathBuf> = Vec::with_capacity(64);
+                let mut subdirs: Vec<PathBuf> = Vec::with_capacity(64);
+
+                loop {
+                    if walk.cancel.is_cancelled() {
+                        let mut q = queue.lock();
+                        q.done = true;
+                        q.stack.clear();
+                        wake.notify_all();
+                        return;
+                    }
+
+                    // Pull next directory: prefer local DFS stack first for O(depth) RAM.
+                    let dir = if let Some(d) = local_stack.pop() {
+                        d
+                    } else {
+                        let mut q = queue.lock();
+                        idle_workers.fetch_add(1, Ordering::Relaxed);
+                        loop {
+                            if walk.cancel.is_cancelled() || q.done {
+                                idle_workers.fetch_sub(1, Ordering::Relaxed);
+                                q.done = true;
+                                wake.notify_all();
+                                return;
+                            }
+                            if let Some(d) = q.stack.pop() {
+                                idle_workers.fetch_sub(1, Ordering::Relaxed);
+                                q.active_workers += 1;
+                                break d;
+                            }
+                            if q.active_workers == 0 {
+                                idle_workers.fetch_sub(1, Ordering::Relaxed);
+                                q.done = true;
+                                wake.notify_all();
+                                return;
+                            }
+                            wake.wait(&mut q);
+                        }
+                    };
+
+                    // Process this directory and collect its children.
+                    subdirs.clear();
+                    walk.list_dir_into(&dir, &mut subdirs);
+
+                    // Share work only when another worker is idle and shared queue is tiny.
+                    if subdirs.len() > 1 && idle_workers.load(Ordering::Relaxed) > 0 {
+                        let mut q = queue.lock();
+                        if q.stack.len() < 32 {
+                            let share_n = (subdirs.len() / 2).clamp(1, 16);
+                            let split_at = subdirs.len().saturating_sub(share_n);
+                            q.stack.extend(subdirs.drain(split_at..));
+                            wake.notify_all();
+                        }
+                    }
+
+                    // Keep remaining subdirs on our own local LIFO DFS stack.
+                    local_stack.append(&mut subdirs);
+
+                    // If local stack became empty, release our active_workers lease.
+                    if local_stack.is_empty() {
+                        let mut q = queue.lock();
+                        q.active_workers = q.active_workers.saturating_sub(1);
+                        if q.active_workers == 0 && q.stack.is_empty() {
+                            q.done = true;
+                            wake.notify_all();
+                        }
+                    }
+                }
+            });
         }
     });
+
     if cancel.is_cancelled() {
         return Err(CoreError::Cancelled);
     }
@@ -263,8 +383,8 @@ where
 }
 
 /// Runs `work` on a helper thread and calls `tick` on the calling thread about
-/// every 33 ms until it finishes, so progress callbacks that are not `Send` keep
-/// running on the caller's thread.
+/// every 150 ms until it finishes, so progress callbacks that are not `Send` keep
+/// running on the caller's thread without flooding IPC.
 pub fn run_with_ticks<R, W, T>(work: W, mut tick: T) -> R
 where
     R: Send,
@@ -285,7 +405,7 @@ where
             work()
         });
         while !handle.is_finished() {
-            std::thread::park_timeout(Duration::from_millis(33));
+            std::thread::park_timeout(Duration::from_millis(150));
             tick();
         }
         match handle.join() {

@@ -3,7 +3,7 @@ id = "windows_ai_chatgpt_desktop_cache"
 name = "ChatGPT Desktop App Cache"
 category = "ai"
 risk = "safe"
-default_selected = true
+default_selected = false
 verified_rebuildable = true
 verified_at = "2026-10-06"
 author = "FreeMyDisk Team"
@@ -17,6 +17,7 @@ conditions = [
 ]
 
 [targets]
+min_age_hours = 336
 paths = [
     { path = "${app_data}/ChatGPT/Cache/*", matcher = "glob" },
     { path = "${app_data}/ChatGPT/Code Cache/*", matcher = "glob" },

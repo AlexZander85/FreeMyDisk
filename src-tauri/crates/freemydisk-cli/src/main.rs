@@ -6,7 +6,7 @@ use comfy_table::{Cell, Color, Table};
 use freemydisk_core::applications::ApplicationService;
 use freemydisk_core::cleanup::disposal::{DisposalEngine, DisposalSummary};
 use freemydisk_core::cleanup::plan::CleanupPlan;
-use freemydisk_core::cleanup::project_artifacts::ProjectArtifactScanner;
+use freemydisk_core::cleanup::project_artifacts::{ProjectArtifactScanner, ProjectMatch};
 use freemydisk_core::cleanup::rule_engine::RuleEngine;
 use freemydisk_core::filesystem::journal::CrashRecoveryJournal;
 use freemydisk_core::privacy::{PrivacyCategoryKind, PrivacyService};
@@ -172,7 +172,7 @@ enum Commands {
         #[arg(short, long)]
         inactive_days: Option<u32>,
 
-        /// Safely trash discovered project artifacts to Recycle Bin
+        /// Move only auto-selected project artifacts to the Recycle Bin (junk and cold)
         #[arg(short, long, default_value_t = false)]
         clean: bool,
 
@@ -351,6 +351,44 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
+fn fail_io(action: &str, e: impl std::fmt::Display) -> ! {
+    eprintln!("{action}: {e}");
+    std::process::exit(1)
+}
+
+fn print_json(value: &impl Serialize) {
+    let mut output = io::stdout().lock();
+    if let Err(e) = serde_json::to_writer_pretty(&mut output, value) {
+        fail_io("Cannot write JSON", e);
+    }
+    if let Err(e) = writeln!(output).and_then(|()| output.flush()) {
+        fail_io("Cannot finish JSON output", e);
+    }
+}
+
+fn flush_prompt() {
+    if let Err(e) = io::stdout().flush() {
+        fail_io("Cannot display confirmation prompt", e);
+    }
+}
+
+enum Confirmation {
+    Prompt,
+    Confirmed,
+}
+
+struct AppOptions {
+    leftovers: bool,
+    clean_leftovers: bool,
+    yes: bool,
+}
+
+enum MaintenanceAction {
+    List,
+    All,
+    Task(String),
+}
+
 fn main() {
     let cli = Cli::parse();
     let cancel = CancellationToken::new();
@@ -428,12 +466,17 @@ fn main() {
             handle_analyze(path, depth, format, &cancel);
         }
         Commands::Maintenance {
-            list,
+            list: _,
             task,
             all,
             format,
         } => {
-            handle_maintenance(list, task, all, format);
+            let action = match task {
+                Some(id) => MaintenanceAction::Task(id),
+                None if all => MaintenanceAction::All,
+                None => MaintenanceAction::List,
+            };
+            handle_maintenance(action, format);
         }
         Commands::Startup { format } => {
             handle_startup(format);
@@ -452,7 +495,14 @@ fn main() {
             yes,
             format,
         } => {
-            handle_apps(leftovers, clean_leftovers, yes, format);
+            handle_apps(
+                AppOptions {
+                    leftovers,
+                    clean_leftovers,
+                    yes,
+                },
+                format,
+            );
         }
         Commands::Privacy {
             clean,
@@ -477,14 +527,21 @@ fn main() {
             handle_vitals(format);
         }
         Commands::Rescue { yes, format } => {
-            handle_rescue(yes, format);
+            handle_rescue(
+                if yes {
+                    Confirmation::Confirmed
+                } else {
+                    Confirmation::Prompt
+                },
+                format,
+            );
         }
         Commands::Virtualization {
-            list,
+            list: _,
             compact,
             format,
         } => {
-            handle_virtualization(list, compact, format);
+            handle_virtualization(compact, format);
         }
     }
 }
@@ -527,7 +584,7 @@ fn handle_scan(
 
     match format {
         OutputFormat::Json => {
-            println!("{}", serde_json::to_string_pretty(&filtered).unwrap());
+            print_json(&filtered);
         }
         OutputFormat::Csv => {
             println!("RuleID,RuleName,Category,Risk,Rebuildable,ItemsCount,TotalBytes");
@@ -669,7 +726,7 @@ fn handle_clean(opts: CleanOptions, cancel: &CancellationToken) {
                 "PERMANENT DELETION".red().bold()
             }
         );
-        io::stdout().flush().unwrap();
+        flush_prompt();
         let mut input = String::new();
         if io::stdin().read_line(&mut input).is_err() || !input.trim().eq_ignore_ascii_case("y") {
             println!("{}", "Cleanup cancelled by user.".yellow());
@@ -680,7 +737,7 @@ fn handle_clean(opts: CleanOptions, cancel: &CancellationToken) {
     if dry_run {
         match format {
             OutputFormat::Json => {
-                println!("{}", serde_json::to_string_pretty(&plan).unwrap());
+                print_json(&plan);
             }
             OutputFormat::Csv => {
                 println!("OriginalPath,Size,IsDir,Risk,DefaultAction");
@@ -741,7 +798,9 @@ fn get_cli_recovery_context() -> (CrashRecoveryJournal, PathBuf) {
     let data_dir = freemydisk_core::shared::paths::app_data_dir()
         .unwrap_or_else(|| std::env::temp_dir().join("freemydisk_cli"));
     let lock_dir = data_dir.join("locks");
-    let _ = std::fs::create_dir_all(&lock_dir);
+    if let Err(e) = std::fs::create_dir_all(&lock_dir) {
+        fail_io("Cannot create cleanup lock directory", e);
+    }
     let journal_path = data_dir.join("journal.db");
     let journal = match CrashRecoveryJournal::open(&journal_path) {
         Ok(j) => j,
@@ -760,7 +819,7 @@ fn get_cli_recovery_context() -> (CrashRecoveryJournal, PathBuf) {
 fn print_disposal_summary(summary: &DisposalSummary, format: OutputFormat) {
     match format {
         OutputFormat::Json => {
-            println!("{}", serde_json::to_string_pretty(summary).unwrap());
+            print_json(summary);
         }
         OutputFormat::Csv => {
             println!("Path,Success,BytesFreed,RouteUsed,Error");
@@ -927,7 +986,7 @@ fn handle_duplicates(
                 format_bytes(selected_bytes).yellow().bold(),
                 result.groups.len().to_string().bold()
             );
-            let _ = io::stdout().flush();
+            flush_prompt();
             let mut input = String::new();
             if io::stdin().read_line(&mut input).is_err() || !input.trim().eq_ignore_ascii_case("y")
             {
@@ -957,7 +1016,7 @@ fn handle_duplicates(
 
     match format {
         OutputFormat::Json => {
-            println!("{}", serde_json::to_string_pretty(&result).unwrap());
+            print_json(&result);
         }
         OutputFormat::Csv => {
             println!("GroupID,Hash,FileSize,FileCount,PotentialSavings,FilePath,IsHardlink");
@@ -1029,7 +1088,10 @@ fn handle_duplicates(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Mirrors the independent large-files command flags"
+)]
 fn handle_large_files(
     roots: Vec<PathBuf>,
     min_size_mb: u64,
@@ -1065,7 +1127,7 @@ fn handle_large_files(
                 target_file.display().to_string().cyan().bold(),
                 format_bytes(file_size).yellow().bold()
             );
-            let _ = io::stdout().flush();
+            flush_prompt();
             let mut input = String::new();
             if io::stdin().read_line(&mut input).is_err() || !input.trim().eq_ignore_ascii_case("y")
             {
@@ -1078,7 +1140,7 @@ fn handle_large_files(
         match LargeFilesScanner::trash_large_file(&target_file, &platform, &journal, &lock_dir) {
             Ok(res) => match format {
                 OutputFormat::Json => {
-                    println!("{}", serde_json::to_string_pretty(&res).unwrap());
+                    print_json(&res);
                 }
                 OutputFormat::Csv => {
                     println!("Path,Success,BytesFreed,RouteUsed,Error");
@@ -1152,7 +1214,7 @@ fn handle_large_files(
                 paths.len().to_string().cyan().bold(),
                 format_bytes(scan_result.total_bytes).yellow().bold()
             );
-            let _ = io::stdout().flush();
+            flush_prompt();
             let mut input = String::new();
             if io::stdin().read_line(&mut input).is_err() || !input.trim().eq_ignore_ascii_case("y")
             {
@@ -1187,7 +1249,7 @@ fn handle_large_files(
 
     match format {
         OutputFormat::Json => {
-            println!("{}", serde_json::to_string_pretty(&scan_result).unwrap());
+            print_json(&scan_result);
         }
         OutputFormat::Csv => {
             println!("Path,Name,Size,Category,Extension");
@@ -1243,6 +1305,14 @@ fn handle_large_files(
     }
 }
 
+fn project_types(project: &ProjectMatch) -> String {
+    std::iter::once(&project.project_type)
+        .chain(&project.additional_types)
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(" + ")
+}
+
 fn handle_artifacts(
     roots: Vec<PathBuf>,
     min_size_mb: u64,
@@ -1287,17 +1357,22 @@ fn handle_artifacts(
 
     if clean {
         let mut artifact_paths = Vec::new();
+        let mut selected_bytes = 0_u64;
+        let mut selected_projects = 0_usize;
         for proj in &scan_result.projects {
-            for art in &proj.artifacts {
+            let before = artifact_paths.len();
+            for art in proj.artifacts.iter().filter(|art| art.selected) {
                 artifact_paths.push(art.path.clone());
+                selected_bytes += art.size_bytes;
             }
+            selected_projects += usize::from(artifact_paths.len() > before);
         }
 
         if artifact_paths.is_empty() {
             if format == OutputFormat::Text {
                 println!(
                     "{}",
-                    "No developer project artifacts found meeting criteria to clean.".green()
+                    "No developer project artifacts eligible for automatic cleanup.".green()
                 );
             } else if format == OutputFormat::Json {
                 println!("[]");
@@ -1309,10 +1384,10 @@ fn handle_artifacts(
             print!(
                 "Found {} project artifact folder(s) ({}) across {} project(s). Proceed with moving to Recycle Bin? [y/N]: ",
                 artifact_paths.len().to_string().cyan().bold(),
-                format_bytes(scan_result.total_reclaimable_bytes).yellow().bold(),
-                scan_result.total_projects.to_string().bold()
+                format_bytes(selected_bytes).yellow().bold(),
+                selected_projects.to_string().bold()
             );
-            let _ = io::stdout().flush();
+            flush_prompt();
             let mut input = String::new();
             if io::stdin().read_line(&mut input).is_err() || !input.trim().eq_ignore_ascii_case("y")
             {
@@ -1347,16 +1422,17 @@ fn handle_artifacts(
 
     match format {
         OutputFormat::Json => {
-            println!("{}", serde_json::to_string_pretty(&scan_result).unwrap());
+            print_json(&scan_result);
         }
         OutputFormat::Csv => {
             println!("ProjectName,ProjectType,ProjectRoot,ArtifactRelativePath,ArtifactSize,ItemCount,InactiveDays,VerifiedRebuildable");
             for p in &scan_result.projects {
+                let types = project_types(p);
                 for a in &p.artifacts {
                     println!(
                         "\"{}\",\"{}\",\"{}\",\"{}\",{},{},{},{}",
                         p.project_name,
-                        p.project_type,
+                        types,
                         p.project_root.display(),
                         a.relative_path,
                         a.size_bytes,
@@ -1395,10 +1471,11 @@ fn handle_artifacts(
                 ]);
 
             for p in &scan_result.projects {
+                let types = project_types(p);
                 for a in &p.artifacts {
                     table.add_row(vec![
                         Cell::new(&p.project_name),
-                        Cell::new(&p.project_type),
+                        Cell::new(&types),
                         Cell::new(&a.relative_path),
                         Cell::new(format_bytes(a.size_bytes)),
                         Cell::new(format!("{}d", a.staleness_days)),
@@ -1434,7 +1511,7 @@ fn handle_analyze(path: PathBuf, depth: usize, format: OutputFormat, cancel: &Ca
 
     match format {
         OutputFormat::Json => {
-            println!("{}", serde_json::to_string_pretty(&root_node).unwrap());
+            print_json(&root_node);
         }
         OutputFormat::Csv => {
             println!("Path,Name,Size,FileCount,DirCount,IsDir");
@@ -1518,14 +1595,14 @@ fn print_tree_node(
     }
 }
 
-fn handle_maintenance(_list: bool, task: Option<String>, all: bool, format: OutputFormat) {
+fn handle_maintenance(action: MaintenanceAction, format: OutputFormat) {
     let service = MaintenanceService::new();
 
-    if let Some(task_id) = task {
+    if let MaintenanceAction::Task(task_id) = action {
         let res = service.execute_task(&task_id);
         match format {
             OutputFormat::Json => {
-                println!("{}", serde_json::to_string_pretty(&res).unwrap());
+                print_json(&res);
             }
             OutputFormat::Csv => {
                 println!("TaskID,Success,Message");
@@ -1552,11 +1629,11 @@ fn handle_maintenance(_list: bool, task: Option<String>, all: bool, format: Outp
         return;
     }
 
-    if all {
+    if matches!(action, MaintenanceAction::All) {
         let results = service.execute_all_recommended();
         match format {
             OutputFormat::Json => {
-                println!("{}", serde_json::to_string_pretty(&results).unwrap());
+                print_json(&results);
             }
             OutputFormat::Csv => {
                 println!("TaskID,Success,Message");
@@ -1586,7 +1663,7 @@ fn handle_maintenance(_list: bool, task: Option<String>, all: bool, format: Outp
     let tasks = service.list_tasks();
     match format {
         OutputFormat::Json => {
-            println!("{}", serde_json::to_string_pretty(&tasks).unwrap());
+            print_json(&tasks);
         }
         OutputFormat::Csv => {
             println!("ID,Title,RiskLevel,Recommended,Description");
@@ -1649,7 +1726,7 @@ fn handle_startup(format: OutputFormat) {
 
     match format {
         OutputFormat::Json => {
-            println!("{}", serde_json::to_string_pretty(&items).unwrap());
+            print_json(&items);
         }
         OutputFormat::Csv => {
             println!("ID,Name,Command,Location,Enabled,Impact,IsCritical");
@@ -1731,7 +1808,7 @@ fn handle_heavy_folders(
 
     match format {
         OutputFormat::Json => {
-            println!("{}", serde_json::to_string_pretty(&res).unwrap());
+            print_json(&res);
         }
         OutputFormat::Csv => {
             println!("Path,Name,Size,FileCount,FolderCount");
@@ -1792,7 +1869,12 @@ fn handle_heavy_folders(
     }
 }
 
-fn handle_apps(leftovers: bool, clean_leftovers: bool, yes: bool, format: OutputFormat) {
+fn handle_apps(options: AppOptions, format: OutputFormat) {
+    let AppOptions {
+        leftovers,
+        clean_leftovers,
+        yes,
+    } = options;
     let service = ApplicationService::new();
     if clean_leftovers {
         let items = match service.scan_leftovers() {
@@ -1844,7 +1926,7 @@ fn handle_apps(leftovers: bool, clean_leftovers: bool, yes: bool, format: Output
                 items.len().to_string().cyan().bold(),
                 format_bytes(total_bytes).yellow().bold()
             );
-            let _ = io::stdout().flush();
+            flush_prompt();
             let mut input = String::new();
             if io::stdin().read_line(&mut input).is_err() || !input.trim().eq_ignore_ascii_case("y")
             {
@@ -1865,14 +1947,10 @@ fn handle_apps(leftovers: bool, clean_leftovers: bool, yes: bool, format: Output
                         items_cleaned: usize,
                         bytes_freed: u64,
                     }
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&LeftoverCleanResult {
-                            items_cleaned: paths.len(),
-                            bytes_freed: freed,
-                        })
-                        .unwrap()
-                    );
+                    print_json(&LeftoverCleanResult {
+                        items_cleaned: paths.len(),
+                        bytes_freed: freed,
+                    });
                 }
                 OutputFormat::Csv => {
                     println!("ItemsCleaned,BytesFreed");
@@ -1906,7 +1984,7 @@ fn handle_apps(leftovers: bool, clean_leftovers: bool, yes: bool, format: Output
 
         match format {
             OutputFormat::Json => {
-                println!("{}", serde_json::to_string_pretty(&items).unwrap());
+                print_json(&items);
             }
             OutputFormat::Csv => {
                 println!("App,Size,Items,Confidence,Path");
@@ -1966,7 +2044,7 @@ fn handle_apps(leftovers: bool, clean_leftovers: bool, yes: bool, format: Output
 
         match format {
             OutputFormat::Json => {
-                println!("{}", serde_json::to_string_pretty(&apps).unwrap());
+                print_json(&apps);
             }
             OutputFormat::Csv => {
                 println!("Name,Version,Publisher,Size,InstallLocation");
@@ -2090,7 +2168,7 @@ fn handle_privacy(
                 target_ids.len().to_string().cyan().bold(),
                 format_bytes(target_size).yellow().bold()
             );
-            let _ = io::stdout().flush();
+            flush_prompt();
             let mut input = String::new();
             if io::stdin().read_line(&mut input).is_err() || !input.trim().eq_ignore_ascii_case("y")
             {
@@ -2116,14 +2194,10 @@ fn handle_privacy(
                             items_cleaned: usize,
                             bytes_reclaimed: u64,
                         }
-                        println!(
-                            "{}",
-                            serde_json::to_string_pretty(&PrivacyCleanResult {
-                                items_cleaned: target_ids.len(),
-                                bytes_reclaimed: freed,
-                            })
-                            .unwrap()
-                        );
+                        print_json(&PrivacyCleanResult {
+                            items_cleaned: target_ids.len(),
+                            bytes_reclaimed: freed,
+                        });
                     }
                     OutputFormat::Csv => {
                         println!("ItemsCleaned,BytesReclaimed");
@@ -2149,7 +2223,7 @@ fn handle_privacy(
 
     match format {
         OutputFormat::Json => {
-            println!("{}", serde_json::to_string_pretty(&items_filtered).unwrap());
+            print_json(&items_filtered);
         }
         OutputFormat::Csv => {
             println!("Browser,Category,Title,Size,ItemCount,Locked");
@@ -2229,7 +2303,7 @@ fn handle_vitals(format: OutputFormat) {
 
     match format {
         OutputFormat::Json => {
-            println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            print_json(&report);
         }
         OutputFormat::Csv => {
             println!("MountPoint,VolumeName,TotalBytes,AvailableBytes,FileSystem");
@@ -2287,8 +2361,8 @@ fn handle_vitals(format: OutputFormat) {
     }
 }
 
-fn handle_rescue(yes: bool, format: OutputFormat) {
-    if !yes {
+fn handle_rescue(confirmation: Confirmation, format: OutputFormat) {
+    if matches!(confirmation, Confirmation::Prompt) {
         println!("{}", "WARNING: Emergency Disk Rescue Protocol".bold().red());
         println!("This will immediately perform all safe emergency disk recovery procedures:");
         println!("  - Disable and remove Windows Hibernation file (hiberfil.sys, saves 8GB-32GB)");
@@ -2299,7 +2373,7 @@ fn handle_rescue(yes: bool, format: OutputFormat) {
         println!("  - Free WSL virtual machine disk sparse allocations");
         println!();
         print!("Proceed with 1-Click Emergency Rescue? [y/N]: ");
-        let _ = io::stdout().flush();
+        flush_prompt();
 
         let mut input = String::new();
         if io::stdin().read_line(&mut input).is_err() || !input.trim().eq_ignore_ascii_case("y") {
@@ -2319,7 +2393,7 @@ fn handle_rescue(yes: bool, format: OutputFormat) {
 
     match format {
         OutputFormat::Json => {
-            println!("{}", serde_json::to_string_pretty(&res).unwrap());
+            print_json(&res);
         }
         OutputFormat::Csv => {
             println!("Action");
@@ -2341,7 +2415,7 @@ fn handle_rescue(yes: bool, format: OutputFormat) {
     }
 }
 
-fn handle_virtualization(_list: bool, compact: Option<String>, format: OutputFormat) {
+fn handle_virtualization(compact: Option<String>, format: OutputFormat) {
     if let Some(distro) = compact {
         println!(
             "{}",
@@ -2352,7 +2426,7 @@ fn handle_virtualization(_list: bool, compact: Option<String>, format: OutputFor
         match freemydisk_core::virtualization::WslManager::compact_distribution(&distro) {
             Ok(res) => match format {
                 OutputFormat::Json => {
-                    println!("{}", serde_json::to_string_pretty(&res).unwrap());
+                    print_json(&res);
                 }
                 OutputFormat::Csv => {
                     println!("Target,BeforeBytes,AfterBytes,FreedBytes,Success,Message");
@@ -2395,7 +2469,7 @@ fn handle_virtualization(_list: bool, compact: Option<String>, format: OutputFor
     let overview = freemydisk_core::virtualization::get_virtualization_overview();
     match format {
         OutputFormat::Json => {
-            println!("{}", serde_json::to_string_pretty(&overview).unwrap());
+            print_json(&overview);
         }
         OutputFormat::Csv => {
             println!("Distribution,ActualBytes,ReclaimableBytes,State,Version,VHDX_Path");

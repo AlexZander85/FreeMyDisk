@@ -205,22 +205,20 @@ pub fn relative_candidates(clues: &AppClues) -> Vec<RelativeCandidate> {
         .map(|s| s.to_string_lossy().to_string())
         .filter(|p| !is_generic_name(p))
     {
-        push_unique(
-            &mut out,
-            vec![parent.clone(), last.clone()],
-            Some(parent.clone()),
-        );
+        push_unique(&mut out, vec![parent.clone(), last.clone()], Some(parent));
     }
 
-    if let Some(v) = &vendor {
+    if let Some(v) = vendor {
         let lower = last.to_lowercase();
         let prefix = format!("{} ", v.to_lowercase());
         if let Some(product) = lower
             .starts_with(&prefix)
-            .then(|| last[prefix.len()..].trim().to_string())
+            .then(|| last.get(prefix.len()..))
+            .flatten()
+            .map(|suffix| suffix.trim().to_owned())
             .filter(|p| !is_generic_name(p))
         {
-            push_unique(&mut out, vec![v.clone(), product], Some(v.clone()));
+            push_unique(&mut out, vec![v.clone(), product], Some(v));
         }
     }
     out

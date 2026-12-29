@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { WinUIButton } from "@/components/winui/WinUIButton";
@@ -31,6 +31,9 @@ import { Card, StatCard, Badge, FilterTabs, EmptyState, ActionBar } from "@/comp
 const fill = (template: string, vars: Record<string, string | number>): string =>
   template.replace(/\{(\w+)\}/g, (m, k: string) => (k in vars ? String(vars[k]) : m));
 
+export type SafetyTier = "junk" | "cold" | "idle" | "warm" | "hot" | "review" | "protected";
+export type GitArtifactStatus = "no_repo" | "ignored" | "not_ignored" | "tracked";
+
 export interface ProjectArtifact {
   path: string;
   relative_path: string;
@@ -42,15 +45,22 @@ export interface ProjectArtifact {
   rebuild_command?: string;
   staleness_days: number;
   selected: boolean;
+  safety_tier?: SafetyTier;
+  git_status?: GitArtifactStatus;
+  has_cachedir_tag?: boolean;
+  has_active_lock?: boolean;
 }
 
 export interface ProjectMatch {
   project_root: string;
   project_type: string;
+  additional_types?: string[];
   project_name: string;
   artifacts: ProjectArtifact[];
   total_reclaimable_bytes: number;
   last_modified_days_ago: number;
+  is_worktree?: boolean;
+  git_branch?: string | null;
 }
 
 export interface ProjectArtifactScanResult {
@@ -72,10 +82,58 @@ interface DisposalSummary {
   failed_trash_paths: string[];
 }
 
-export const ProjectArtifactsView: React.FC = () => {
-  const { t } = useI18nStore();
+interface StorageVolumeInfo {
+  mount_point: string;
+  volume_name: string;
+  total_bytes: number;
+  available_bytes: number;
+  file_system: string;
+  is_removable: boolean;
+}
+
+interface ProjectArtifactsViewProps {
+  initialDrive?: string;
+  autoScan?: boolean;
+  navNonce?: number;
+}
+
+const ecosystems = (project: ProjectMatch) => [project.project_type, ...(project.additional_types ?? [])];
+const ecosystemLabel = (id: string) => id.replace(/^project_/, "").replace(/_/g, " ").toUpperCase();
+
+export const ProjectArtifactsView: React.FC<ProjectArtifactsViewProps> = ({
+  initialDrive,
+  autoScan,
+  navNonce,
+}) => {
+  const { t, locale } = useI18nStore();
+  const ru = locale === "ru";
+  const [volumes, setVolumes] = useState<StorageVolumeInfo[]>([]);
+  const [selectedDrive, setSelectedDrive] = useState<string>(initialDrive || "ALL");
+  const [customRoot, setCustomRoot] = useState("");
+
+  const tierBadge = (tier?: SafetyTier): { label: string; tone: "success" | "accent" | "warning" | "danger" | "neutral" } | null => {
+    if (!tier) return null;
+    const isRu = locale === "ru";
+    switch (tier) {
+      case "junk":
+        return { label: isRu ? "Мусор" : "Junk", tone: "success" };
+      case "cold":
+        return { label: isRu ? "Холодный" : "Cold", tone: "success" };
+      case "idle":
+        return { label: isRu ? "Простой" : "Idle", tone: "accent" };
+      case "warm":
+        return { label: isRu ? "Тёплый" : "Warm", tone: "warning" };
+      case "hot":
+        return { label: isRu ? "Активный" : "Hot", tone: "danger" };
+      case "review":
+        return { label: isRu ? "Проверить" : "Review", tone: "warning" };
+      case "protected":
+        return { label: isRu ? "Защищён (Git)" : "Protected (Git)", tone: "danger" };
+    }
+  };
   const [scanning, setScanning] = useState(false);
   const [cleaning, setCleaning] = useState(false);
+  const localCleaning = React.useRef(false);
   const [scanResult, setScanResult] = useState<ProjectArtifactScanResult | null>(null);
   const [minSizeMb, setMinSizeMb] = useState<number>(5);
   const [expandedProjects, setExpandedProjects] = useState<Set<string>>(new Set());
@@ -94,7 +152,8 @@ export const ProjectArtifactsView: React.FC = () => {
           return {
             ...proj,
             artifacts,
-            total_reclaimable_bytes: artifacts.reduce((acc, a) => acc + a.size_bytes, 0),
+            total_reclaimable_bytes: artifacts.reduce((acc, a) =>
+              acc + (a.safety_tier === "protected" || a.has_active_lock ? 0 : a.size_bytes), 0),
           };
         })
         .filter((p) => p.artifacts.length > 0);
@@ -117,14 +176,17 @@ export const ProjectArtifactsView: React.FC = () => {
     return `${(bytes / Math.pow(k, i)).toFixed(1)} ${sizes[i]}`;
   };
 
-  const handleScan = async () => {
+  const handleScan = async (driveOverride?: string) => {
+    const targetDrive = driveOverride ?? (customRoot.trim() || selectedDrive);
     setScanning(true);
     setDisposalSummary(null);
     try {
       const res = await invoke<ProjectArtifactScanResult>("scan_project_artifacts", {
+        roots: targetDrive === "ALL" ? [] : [targetDrive],
         minSizeBytes: minSizeMb * 1024 * 1024,
       });
       setScanResult(res);
+      setFilterType("all");
       // Auto-expand top 5 projects
       const topIds = new Set(res.projects.slice(0, 5).map((p) => p.project_root));
       setExpandedProjects(topIds);
@@ -138,6 +200,56 @@ export const ProjectArtifactsView: React.FC = () => {
       setScanning(false);
     }
   };
+
+  useEffect(() => {
+    invoke<StorageVolumeInfo[]>("get_storage_volumes")
+      .then((vols) => setVolumes(vols))
+      .catch(() => {});
+  }, []);
+
+  // A cleanup keeps running in the backend when this view unmounts. Restore its
+  // state from the backend so the clean button stays disabled until it finishes.
+  useEffect(() => {
+    let cancelled = false;
+    const sync = async () => {
+      try {
+        const active = await invoke<string[]>("get_active_operations");
+        if (!cancelled && !localCleaning.current) {
+          setCleaning(active.includes("disposal"));
+        }
+      } catch {
+        /* non-Tauri test environment */
+      }
+    };
+    void sync();
+    const timer = window.setInterval(sync, 2000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (initialDrive) {
+      setCustomRoot("");
+      setSelectedDrive(initialDrive);
+      if (autoScan) {
+        void handleScan(initialDrive);
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialDrive, autoScan, navNonce]);
+
+  const byDrive = useMemo(() => {
+    if (!scanResult) return [];
+    const map = new Map<string, number>();
+    for (const p of scanResult.projects) {
+      const m = /^([A-Za-z]:)/.exec(p.project_root);
+      const drv = m ? m[1].toUpperCase() : "C:";
+      map.set(drv, (map.get(drv) ?? 0) + p.total_reclaimable_bytes);
+    }
+    return Array.from(map.entries()).sort((a, b) => b[1] - a[1]);
+  }, [scanResult]);
 
   const toggleExpand = (root: string) => {
     const next = new Set(expandedProjects);
@@ -153,7 +265,7 @@ export const ProjectArtifactsView: React.FC = () => {
       return {
         ...proj,
         artifacts: proj.artifacts.map((art) => {
-          if (art.path !== artifactPath) return art;
+          if (art.path !== artifactPath || art.has_active_lock || art.safety_tier === "protected") return art;
           return { ...art, selected: !art.selected };
         }),
       };
@@ -161,13 +273,22 @@ export const ProjectArtifactsView: React.FC = () => {
     setScanResult({ ...scanResult, projects: nextProjects });
   };
 
+  const projectTypes = Array.from(new Set(scanResult?.projects.flatMap(ecosystems) ?? []));
+  const activeFilter = projectTypes.includes(filterType) ? filterType : "all";
+  const matchesFilter = (p: ProjectMatch) => activeFilter === "all" || ecosystems(p).includes(activeFilter);
+
   const selectStaleOnly = (daysThreshold = 30) => {
     if (!scanResult) return;
-    const nextProjects = scanResult.projects.map((proj) => ({
+    const nextProjects = scanResult.projects.map((proj) => !matchesFilter(proj) ? proj : ({
       ...proj,
       artifacts: proj.artifacts.map((art) => ({
         ...art,
-        selected: art.staleness_days >= daysThreshold && art.risk === "safe",
+        selected:
+          art.safety_tier !== "protected" &&
+          art.safety_tier !== "hot" &&
+          art.safety_tier !== "review" &&
+          art.verified_rebuildable &&
+          (art.staleness_days >= daysThreshold || art.safety_tier === "cold" || art.safety_tier === "junk"),
       })),
     }));
     setScanResult({ ...scanResult, projects: nextProjects });
@@ -175,11 +296,15 @@ export const ProjectArtifactsView: React.FC = () => {
 
   const selectAllSafe = () => {
     if (!scanResult) return;
-    const nextProjects = scanResult.projects.map((proj) => ({
+    const nextProjects = scanResult.projects.map((proj) => !matchesFilter(proj) ? proj : ({
       ...proj,
       artifacts: proj.artifacts.map((art) => ({
         ...art,
-        selected: art.risk === "safe" && art.verified_rebuildable,
+        selected:
+          art.safety_tier !== "protected" &&
+          art.safety_tier !== "hot" &&
+          art.safety_tier !== "review" &&
+          art.verified_rebuildable,
       })),
     }));
     setScanResult({ ...scanResult, projects: nextProjects });
@@ -187,7 +312,7 @@ export const ProjectArtifactsView: React.FC = () => {
 
   const deselectAll = () => {
     if (!scanResult) return;
-    const nextProjects = scanResult.projects.map((proj) => ({
+    const nextProjects = scanResult.projects.map((proj) => !matchesFilter(proj) ? proj : ({
       ...proj,
       artifacts: proj.artifacts.map((art) => ({
         ...art,
@@ -197,14 +322,14 @@ export const ProjectArtifactsView: React.FC = () => {
     setScanResult({ ...scanResult, projects: nextProjects });
   };
 
-  const selectedArtifacts = scanResult
-    ? scanResult.projects.flatMap((p) => p.artifacts.filter((a) => a.selected))
-    : [];
+  const filteredProjects = scanResult?.projects.filter(matchesFilter) ?? [];
+  const selectedArtifacts = filteredProjects.flatMap((p) => p.artifacts.filter((a) => a.selected));
 
   const totalSelectedBytes = selectedArtifacts.reduce((acc, a) => acc + a.size_bytes, 0);
 
   const handleCleanSelected = async () => {
-    if (selectedArtifacts.length === 0 || !scanResult) return;
+    if (selectedArtifacts.length === 0 || !scanResult || localCleaning.current || cleaning) return;
+    localCleaning.current = true;
     setCleaning(true);
     try {
       const paths = selectedArtifacts.map((a) => a.path);
@@ -235,6 +360,7 @@ export const ProjectArtifactsView: React.FC = () => {
       console.error("Cleanup error:", e);
       toast.error(t.projectArtifacts.cleanupFailedTitle, String(e));
     } finally {
+      localCleaning.current = false;
       setCleaning(false);
     }
   };
@@ -246,16 +372,6 @@ export const ProjectArtifactsView: React.FC = () => {
       console.error("Failed to reveal:", e);
     }
   };
-
-  const projectTypes = scanResult
-    ? Array.from(new Set(scanResult.projects.map((p) => p.project_type)))
-    : [];
-
-  const filteredProjects = scanResult
-    ? scanResult.projects.filter(
-        (p) => filterType === "all" || p.project_type === filterType
-      )
-    : [];
 
   return (
     <div className="space-y-5">
@@ -280,6 +396,7 @@ export const ProjectArtifactsView: React.FC = () => {
                 onChange={(e) => setMinSizeMb(Number(e.target.value))}
                 className="bg-transparent text-[var(--text-primary)] font-ibm-mono text-sm focus:outline-none cursor-pointer"
               >
+                <option value={1 / 1024} className="bg-[var(--bg-card)] text-[var(--text-primary)]">≥ 1 KB</option>
                 <option value={1} className="bg-[var(--bg-card)] text-[var(--text-primary)]">≥ 1 MB</option>
                 <option value={5} className="bg-[var(--bg-card)] text-[var(--text-primary)]">≥ 5 MB</option>
                 <option value={20} className="bg-[var(--bg-card)] text-[var(--text-primary)]">≥ 20 MB</option>
@@ -289,7 +406,7 @@ export const ProjectArtifactsView: React.FC = () => {
 
             <WinUIButton
               variant={selectedArtifacts.length > 0 ? "standard" : "primary"}
-              onClick={handleScan}
+              onClick={() => handleScan()}
               disabled={scanning || cleaning}
               icon={<ArrowClockwise20Regular className={`w-4 h-4 ${scanning ? "animate-spin" : ""}`} />}
             >
@@ -297,6 +414,51 @@ export const ProjectArtifactsView: React.FC = () => {
             </WinUIButton>
           </div>
         </div>
+
+        <label className="flex flex-wrap items-center gap-2 text-xs text-[var(--text-secondary)]">
+          {ru ? "Папка вместо диска" : "Folder instead of drive"}
+          <input
+            className="h-8 flex-1 min-w-40 rounded-md border border-[var(--border-card)] bg-[var(--bg-input)] px-2 font-code text-[var(--text-primary)]"
+            value={customRoot}
+            disabled={scanning || cleaning}
+            placeholder="D:\Projects"
+            onChange={(event) => setCustomRoot(event.target.value)}
+          />
+        </label>
+
+        {/* Drive selector */}
+        {volumes.length > 0 && (
+          <div className="pt-3 border-t border-[var(--border-divider)] flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-xs font-medium text-[var(--text-secondary)]">
+                {ru ? "Диск для сканирования:" : "Target drive:"}
+              </span>
+              <FilterTabs
+                items={[
+                  { id: "ALL", label: ru ? `Все диски (${volumes.length})` : `All drives (${volumes.length})` },
+                  ...volumes.map((v) => ({
+                    id: v.mount_point,
+                    label: `${v.mount_point.replace(/[\\/]+$/, "")}${v.volume_name ? ` (${v.volume_name})` : ""}`,
+                  })),
+                ]}
+                value={customRoot.trim() ? "" : selectedDrive}
+                onChange={(drive) => {
+                  setCustomRoot("");
+                  setSelectedDrive(drive);
+                }}
+              />
+            </div>
+            {byDrive.length > 0 && (
+              <div className="flex items-center gap-1.5 flex-wrap">
+                {byDrive.map(([drv, bytes]) => (
+                  <Badge key={drv} tone="accent" className="font-mono">
+                    {drv} {formatBytes(bytes)}
+                  </Badge>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
 
         {/* Quick selection and type filter (when results exist) */}
         {scanResult && scanResult.projects.length > 0 && (
@@ -324,10 +486,10 @@ export const ProjectArtifactsView: React.FC = () => {
                   { id: "all", label: t.projectArtifacts.filterAll, count: scanResult.projects.length },
                   ...projectTypes.map((tItem) => ({
                     id: tItem,
-                    label: tItem.replace("project_", "").toUpperCase(),
+                    label: ecosystemLabel(tItem),
                   })),
                 ]}
-                value={filterType}
+                value={activeFilter}
                 onChange={setFilterType}
                 className="min-w-0"
               />
@@ -381,14 +543,21 @@ export const ProjectArtifactsView: React.FC = () => {
         <LiveScanProgressWidget
           scanType="projects"
           title={t.projectArtifacts.scanning}
-          subtitle="Searching for software build artifacts (node_modules, target, .gradle, bin, obj)..."
+          subtitle={
+            ru
+              ? "Поиск артефактов сборки (node_modules, target, .gradle, .venv, bin, obj) с проверкой Git..."
+              : "Searching for software build artifacts (node_modules, target, .gradle, bin, obj)..."
+          }
         />
       ) : cleaning ? (
         <LiveScanProgressWidget
           scanType="disposal"
-          title="Cleaning developer build artifacts..."
-          subtitle="Recycling selected project build folders"
-          showCancel={false}
+          title={ru ? "Очистка артефактов проектов..." : "Cleaning developer build artifacts..."}
+          subtitle={
+            ru
+              ? "Перемещение выбранных папок сборки в Корзину"
+              : "Recycling selected project build folders"
+          }
         />
       ) : null}
 
@@ -397,10 +566,10 @@ export const ProjectArtifactsView: React.FC = () => {
         <Card padded={false} className="overflow-hidden divide-y divide-[var(--border-divider)]">
           {filteredProjects.map((project) => {
             const isExpanded = expandedProjects.has(project.project_root);
-            const typeLabel = project.project_type.replace("project_", "").toUpperCase();
+            const typeLabel = ecosystems(project).map(ecosystemLabel).join(" · ");
 
             return (
-              <div key={project.project_root}>
+              <div key={project.artifacts[0].path}>
                 <div
                   onClick={() => toggleExpand(project.project_root)}
                   className="px-4 py-3 flex items-center justify-between gap-3 cursor-pointer hover:bg-[var(--fill-subtle)] transition-colors"
@@ -414,6 +583,14 @@ export const ProjectArtifactsView: React.FC = () => {
                       <div className="flex items-center gap-2 flex-wrap">
                         <span className="text-sm font-medium text-[var(--text-primary)] truncate">{project.project_name}</span>
                         <Badge>{typeLabel}</Badge>
+                        {project.is_worktree && (
+                          <Badge tone="accent">
+                            Worktree{project.git_branch ? `: ${project.git_branch}` : ""}
+                          </Badge>
+                        )}
+                        {!project.is_worktree && project.git_branch && (
+                          <Badge className="font-code">{project.git_branch}</Badge>
+                        )}
                         {project.last_modified_days_ago > 30 && (
                           <Badge tone="warning">
                             <Clock20Regular className="w-3.5 h-3.5" />
@@ -444,23 +621,34 @@ export const ProjectArtifactsView: React.FC = () => {
 
                 {isExpanded && (
                   <div className="border-t border-[var(--border-divider)] bg-[var(--fill-subtle)] divide-y divide-[var(--border-divider)]">
-                    {project.artifacts.map((art) => (
+                    {project.artifacts.map((art) => {
+                      const tb = tierBadge(art.safety_tier);
+                      const isBlocked = art.safety_tier === "protected" || !!art.has_active_lock;
+                      return (
                       <div
                         key={art.path}
-                        onClick={() => toggleArtifactSelected(project.project_root, art.path)}
-                        className="pl-11 pr-4 py-2 flex items-center justify-between gap-3 hover:bg-[var(--fill-subtle-hover)] cursor-pointer transition-colors"
+                        onClick={() => !isBlocked && toggleArtifactSelected(project.project_root, art.path)}
+                        className={`pl-11 pr-4 py-2 flex items-center justify-between gap-3 transition-colors ${
+                          isBlocked ? "opacity-60 cursor-not-allowed" : "hover:bg-[var(--fill-subtle-hover)] cursor-pointer"
+                        }`}
                       >
                         <div className="flex items-center gap-3 min-w-0">
                           <input
                             type="checkbox"
                             checked={art.selected}
+                            disabled={isBlocked}
                             onChange={() => {}}
-                            className="accent-[var(--accent)] w-4 h-4 shrink-0 cursor-pointer"
+                            className="accent-[var(--accent)] w-4 h-4 shrink-0 cursor-pointer disabled:cursor-not-allowed"
                           />
                           <div className="min-w-0">
                             <div className="flex items-center gap-2 flex-wrap">
                               <span className="font-code text-xs font-semibold text-[var(--text-primary)]">{art.relative_path}</span>
                               <Badge className="capitalize">{art.category}</Badge>
+                              {tb && <Badge tone={tb.tone}>{tb.label}</Badge>}
+                              {art.has_cachedir_tag && <Badge tone="success">CACHEDIR.TAG</Badge>}
+                              {art.git_status === "ignored" && (
+                                <Badge tone="success">{locale === "ru" ? "Git ignore ✓" : "Git ignored ✓"}</Badge>
+                              )}
                               {art.rebuild_command && (
                                 <span title={t.projectArtifacts.rebuildCommand}>
                                   <Badge className="font-code">
@@ -480,7 +668,8 @@ export const ProjectArtifactsView: React.FC = () => {
                           {formatBytes(art.size_bytes)}
                         </div>
                       </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
               </div>
@@ -491,33 +680,46 @@ export const ProjectArtifactsView: React.FC = () => {
 
       {/* Empty state */}
       {!scanning && (!scanResult || scanResult.projects.length === 0) && (
-        <EmptyState icon={<Code20Regular />} title={t.projectArtifacts.readyTitle} description={t.projectArtifacts.readyDesc} />
+        <EmptyState icon={<Code20Regular />} title={scanResult ? t.projectArtifacts.noProjectsFound : t.projectArtifacts.readyTitle} description={scanResult ? t.projectArtifacts.noProjectsDesc : t.projectArtifacts.readyDesc} />
       )}
 
-      {/* Selection action bar */}
-      {selectedArtifacts.length > 0 && (
+      {/* Selection action bar — always visible after a scan so the clean action
+          cannot disappear when nothing is selected yet. */}
+      {!scanning && scanResult && scanResult.projects.length > 0 && (
         <ActionBar
           summary={
-            <span className="text-[var(--text-primary)] font-medium">
-              {fill(t.cleanup.selectedSummary, {
-                count: selectedArtifacts.length,
-                size: formatBytes(totalSelectedBytes),
-              })}
-            </span>
+            selectedArtifacts.length > 0 ? (
+              <span className="text-[var(--text-primary)] font-medium">
+                {fill(t.cleanup.selectedSummary, {
+                  count: selectedArtifacts.length,
+                  size: formatBytes(totalSelectedBytes),
+                })}
+              </span>
+            ) : (
+              <span className="text-[var(--text-secondary)]">
+                {ru ? "Выберите артефакты для очистки" : "Select artifacts to clean"}
+              </span>
+            )
           }
         >
-          <WinUIButton variant="subtle" onClick={deselectAll}>
+          <WinUIButton
+            variant="subtle"
+            onClick={deselectAll}
+            disabled={selectedArtifacts.length === 0}
+          >
             {t.projectArtifacts.clearSelection}
           </WinUIButton>
           <WinUIButton
             variant="primary"
             onClick={handleCleanSelected}
-            disabled={cleaning || scanning}
+            disabled={cleaning || scanning || selectedArtifacts.length === 0}
             icon={<Delete20Regular className="w-4 h-4" />}
           >
             {cleaning
               ? t.common.deleting
-              : `${t.projectArtifacts.cleanSelected} (${selectedArtifacts.length}) · ${formatBytes(totalSelectedBytes)}`}
+              : selectedArtifacts.length > 0
+              ? `${t.projectArtifacts.cleanSelected} (${selectedArtifacts.length}) · ${formatBytes(totalSelectedBytes)}`
+              : t.projectArtifacts.cleanSelected}
           </WinUIButton>
         </ActionBar>
       )}

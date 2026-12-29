@@ -434,6 +434,12 @@ fn test_default_selected_rules_are_safe_regenerable_junk() {
     }
 
     let never = [
+        "windows_ai_cursor",
+        "windows_ai_github_copilot_logs",
+        "windows_ai_chatgpt_desktop_cache",
+        "windows_dev_rustup_tmp",
+        "windows_system_app_updaters",
+        "windows_system_shader_cache",
         "windows_ai_ollama_cache",
         "windows_ai_huggingface_cache",
         "windows_ai_huggingface_xet_cache",
@@ -473,10 +479,28 @@ fn test_default_selected_rules_are_safe_regenerable_junk() {
             .rules()
             .iter()
             .filter(|r| r.rule.category == "development")
-            .filter(|r| r.rule.default_selected)
-            .all(|r| r.rule.id == "windows_dev_rustup_tmp"),
+            .all(|r| !r.rule.default_selected),
         "package and toolchain caches are opt-in"
     );
+}
+
+#[test]
+fn agent_history_and_pending_installers_are_not_cleanup_targets() {
+    let engine = RuleEngine::new();
+    for id in [
+        "windows_ai_codex_cli_cache",
+        "windows_ai_claude_code_logs",
+        "windows_ai_cursor",
+        "windows_system_app_updaters",
+    ] {
+        let rule = engine.rules().iter().find(|r| r.rule.id == id).unwrap();
+        assert!(rule.targets.min_age_hours.is_some_and(|age| age >= 336));
+        assert!(rule
+            .targets
+            .paths
+            .iter()
+            .all(|p| !p.path.contains("sessions") && !p.path.contains("pending")));
+    }
 }
 
 fn summary_with(
@@ -568,4 +592,34 @@ fn custom_rules_cannot_reuse_a_builtin_id() {
         .collect();
     assert_eq!(temp_rules.len(), 1);
     assert!(!format!("{:?}", temp_rules[0].targets).contains("Documents"));
+}
+
+#[test]
+fn test_no_duplicate_builtin_target_paths() {
+    use std::collections::HashMap;
+
+    let engine = RuleEngine::new();
+    let mut owners: HashMap<String, String> = HashMap::new();
+    let mut duplicates = Vec::new();
+
+    for rule in engine.rules() {
+        for target in &rule.targets.paths {
+            let norm = target
+                .path
+                .replace('\\', "/")
+                .trim_end_matches('/')
+                .to_ascii_lowercase();
+            if let Some(prev_rule) = owners.insert(norm.clone(), rule.rule.id.clone()) {
+                if prev_rule != rule.rule.id {
+                    duplicates.push(format!("{} -> {} and {}", norm, prev_rule, rule.rule.id));
+                }
+            }
+        }
+    }
+
+    assert!(
+        duplicates.is_empty(),
+        "Built-in cleanup rules contain overlapping target paths:\n{}",
+        duplicates.join("\n")
+    );
 }

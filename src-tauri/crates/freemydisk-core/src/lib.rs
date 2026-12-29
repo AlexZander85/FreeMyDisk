@@ -31,6 +31,10 @@ pub mod storage {
     pub mod hash_cache;
     pub mod heavy_folders;
     pub mod large_files;
+    pub mod package_duplicates;
+    pub mod profile_audit;
+    pub mod review;
+    pub mod space_changes;
     pub mod spill_store;
     pub mod traversal;
 }

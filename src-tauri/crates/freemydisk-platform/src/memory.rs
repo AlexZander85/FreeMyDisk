@@ -5,6 +5,7 @@ pub fn trim_working_set() -> bool {
     use windows_sys::Win32::System::ProcessStatus::EmptyWorkingSet;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
+    // SAFETY: The current process pseudo-handle is valid for this synchronous trim and needs no close.
     unsafe {
         let handle = GetCurrentProcess();
         EmptyWorkingSet(handle) != 0

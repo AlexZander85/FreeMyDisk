@@ -70,6 +70,30 @@ fn system_drive() -> String {
         .to_string()
 }
 
+pub(super) fn with_stopped_service<T>(
+    name: &str,
+    work: impl FnOnce() -> std::io::Result<T>,
+) -> Result<T, PlatformError> {
+    let control = |action: &str| match run_hidden_with_timeout(
+        "net",
+        &[action, name],
+        RESCUE_COMMAND_TIMEOUT,
+    ) {
+        TimedCommand::Exited(status) if status.success() => Ok(()),
+        outcome => Err(PlatformError::OperationFailed(format!(
+            "net {action} {name} failed: {outcome:?}"
+        ))),
+    };
+    control("stop")?;
+    let result = work();
+    let restart = control("start");
+    match (result, restart) {
+        (Err(io), Err(service)) => Err(PlatformError::OperationFailed(format!("{io}. {service}"))),
+        (_, Err(e)) => Err(e),
+        (result, Ok(())) => result.map_err(PlatformError::Io),
+    }
+}
+
 pub struct WindowsSystemMaintenanceHandler;
 
 impl WindowsSystemMaintenanceHandler {
@@ -77,19 +101,29 @@ impl WindowsSystemMaintenanceHandler {
         Self
     }
 
-    #[allow(clippy::permissions_set_readonly_false)]
+    #[allow(
+        clippy::permissions_set_readonly_false,
+        reason = "Windows uses this to clear FILE_ATTRIBUTE_READONLY"
+    )]
     pub fn clean_target_dir(dir: PathBuf, label: &str, actions: &mut Vec<String>) -> u64 {
         let mut cleaned = 0u64;
         if dir.exists() {
             if let Ok(entries) = std::fs::read_dir(&dir) {
                 for entry in entries.flatten() {
                     let path = entry.path();
+                    if crate::traits::is_link_or_reparse_point(&path) {
+                        continue;
+                    }
                     if path.is_file() {
                         if let Ok(meta) = path.metadata() {
                             let len = meta.len();
                             let mut perms = meta.permissions();
                             perms.set_readonly(false);
-                            let _ = std::fs::set_permissions(&path, perms);
+                            if meta.permissions().readonly()
+                                && std::fs::set_permissions(&path, perms).is_err()
+                            {
+                                continue;
+                            }
                             if std::fs::remove_file(&path).is_ok() {
                                 cleaned += len;
                             }
@@ -112,18 +146,28 @@ impl WindowsSystemMaintenanceHandler {
         cleaned
     }
 
-    #[allow(clippy::permissions_set_readonly_false)]
+    #[allow(
+        clippy::permissions_set_readonly_false,
+        reason = "Windows uses this to clear FILE_ATTRIBUTE_READONLY"
+    )]
     pub fn clean_target_dir_tolerant(dir: &std::path::Path) -> u64 {
         let mut cleaned = 0u64;
         if let Ok(entries) = std::fs::read_dir(dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
+                if crate::traits::is_link_or_reparse_point(&path) {
+                    continue;
+                }
                 if path.is_file() {
                     if let Ok(meta) = path.metadata() {
                         let len = meta.len();
                         let mut perms = meta.permissions();
                         perms.set_readonly(false);
-                        let _ = std::fs::set_permissions(&path, perms);
+                        if meta.permissions().readonly()
+                            && std::fs::set_permissions(&path, perms).is_err()
+                        {
+                            continue;
+                        }
                         if std::fs::remove_file(&path).is_ok() {
                             cleaned += len;
                         }
@@ -142,6 +186,7 @@ impl WindowsSystemMaintenanceHandler {
     }
 
     pub fn query_recycle_bin_for_drive(drive: Option<&str>) -> Result<(u64, u64), PlatformError> {
+        // SAFETY: SHQUERYRBINFO has its required size and the optional terminated drive name lives through the query.
         unsafe {
             use windows_sys::Win32::UI::Shell::{SHQueryRecycleBinW, SHQUERYRBINFO};
             let mut info: SHQUERYRBINFO = std::mem::zeroed();
@@ -186,6 +231,7 @@ impl WindowsSystemMaintenanceHandler {
             .map(|(s, _)| s)
             .unwrap_or(0);
 
+        // SAFETY: The optional drive buffer outlives the call and the no-UI flags permit a null owner.
         unsafe {
             use windows_sys::Win32::UI::Shell::{
                 SHEmptyRecycleBinW, SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI, SHERB_NOSOUND,
@@ -217,6 +263,9 @@ impl WindowsSystemMaintenanceHandler {
         let mut count = 0u64;
         if let Ok(entries) = std::fs::read_dir(dir) {
             for entry in entries.flatten() {
+                if crate::traits::is_link_or_reparse_point(&entry.path()) {
+                    continue;
+                }
                 if let Ok(m) = entry.metadata() {
                     if m.is_file() {
                         size += m.len();
@@ -248,10 +297,14 @@ impl WindowsSystemMaintenanceHandler {
         std::thread::spawn(move || {
             // Deletes on several threads; see `recycle_bin::empty_fast`.
             let hr = match super::recycle_bin::empty_fast(|_| {}) {
-                Ok(_) => 0i32,
-                Err(_) => -1i32,
+                Ok(outcome) if outcome.files_failed == 0 => 0i32,
+                _ => -1i32,
             };
-            let _ = tx.send(hr);
+            if let Err(late) = tx.send(hr) {
+                if late.0 < 0 {
+                    eprintln!("Recycle Bin cleanup failed after the timeout");
+                }
+            }
         });
 
         match rx.recv_timeout(RECYCLE_BIN_TIMEOUT) {
@@ -411,7 +464,7 @@ impl PlatformSystemMaintenance for WindowsSystemMaintenanceHandler {
                 // 1. Delete icon and thumbnail cache files
                 if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
                     let icon_db = PathBuf::from(&local_app_data).join("IconCache.db");
-                    let _ = std::fs::remove_file(icon_db);
+                    super::remove_cache_file(&icon_db)?;
 
                     let exp_dir =
                         PathBuf::from(&local_app_data).join(r"Microsoft\Windows\Explorer");
@@ -419,13 +472,14 @@ impl PlatformSystemMaintenance for WindowsSystemMaintenanceHandler {
                         for entry in entries.flatten() {
                             let fname = entry.file_name().to_string_lossy().to_string();
                             if fname.starts_with("iconcache_") || fname.starts_with("thumbcache_") {
-                                let _ = std::fs::remove_file(entry.path());
+                                super::remove_cache_file(&entry.path())?;
                             }
                         }
                     }
                 }
 
                 // 2. Notify Windows Shell smoothly via SHChangeNotify without disrupting explorer.exe
+                // SAFETY: SHCNE_ASSOCCHANGED accepts two null item identifiers.
                 unsafe {
                     windows_sys::Win32::UI::Shell::SHChangeNotify(
                         windows_sys::Win32::UI::Shell::SHCNE_ASSOCCHANGED as i32,
@@ -463,15 +517,12 @@ impl PlatformSystemMaintenance for WindowsSystemMaintenanceHandler {
                             .to_string(),
                     ));
                 }
-                let _ = hidden_cmd("net").args(["stop", "wsearch"]).output();
-
-                if let Ok(prog_data) = std::env::var("PROGRAMDATA") {
-                    let edb_path = PathBuf::from(prog_data)
-                        .join(r"Microsoft\Search\Data\Applications\Windows\Windows.edb");
-                    let _ = std::fs::remove_file(edb_path);
-                }
-
-                let _ = hidden_cmd("net").args(["start", "wsearch"]).output();
+                let prog_data = std::env::var_os("PROGRAMDATA").ok_or_else(|| {
+                    PlatformError::OperationFailed("PROGRAMDATA is not set".into())
+                })?;
+                let edb_path = PathBuf::from(prog_data)
+                    .join(r"Microsoft\Search\Data\Applications\Windows\Windows.edb");
+                with_stopped_service("wsearch", || super::remove_cache_file(&edb_path))?;
                 Ok("Windows Search Index Catalog has been reset and the indexing service restarted.".to_string())
             }
 
@@ -608,6 +659,110 @@ impl PlatformSystemMaintenance for WindowsSystemMaintenanceHandler {
             MaintenanceTaskKind::StoreCacheReset => {
                 let _ = hidden_cmd("wsreset.exe").output();
                 Ok("Microsoft Store cache reset command executed successfully.".to_string())
+            }
+
+            MaintenanceTaskKind::WinSxSCleanup => {
+                if !crate::windows::is_elevated_windows() {
+                    return Err(PlatformError::ElevationRequired(
+                        "Administrator privileges are required to clean the WinSxS component store."
+                            .to_string(),
+                    ));
+                }
+                // Try Windows' official COM Update Cleanup handler first (honest before/after verification).
+                if let Ok(purge) = super::disk_cleanup::volume_cache_purge(
+                    super::disk_cleanup::VolumeCacheKind::UpdateCleanup,
+                    &|| false,
+                ) {
+                    match purge.status {
+                        super::disk_cleanup::VolumeCachePurgeStatus::Completed
+                        | super::disk_cleanup::VolumeCachePurgeStatus::Partial
+                            if purge.released_bytes > 0 =>
+                        {
+                            return Ok(format!(
+                                "WinSxS component store cleaned via Windows Disk Cleanup COM ({} freed).",
+                                format_size(purge.released_bytes)
+                            ));
+                        }
+                        super::disk_cleanup::VolumeCachePurgeStatus::NothingToPurge => {
+                            return Ok(
+                                "WinSxS component store has no superseded updates to reclaim."
+                                    .to_string(),
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+                // Fallback to official DISM StartComponentCleanup.
+                let dism = hidden_cmd("dism.exe")
+                    .args(["/Online", "/Cleanup-Image", "/StartComponentCleanup"])
+                    .output()
+                    .map_err(|e| {
+                        PlatformError::OperationFailed(format!("Failed to invoke dism.exe: {}", e))
+                    })?;
+                if dism.status.success() {
+                    Ok("DISM WinSxS component store cleanup completed successfully.".to_string())
+                } else {
+                    Err(PlatformError::OperationFailed(format!(
+                        "DISM StartComponentCleanup exited with code {}",
+                        dism.status.code().unwrap_or(-1)
+                    )))
+                }
+            }
+
+            MaintenanceTaskKind::WindowsOldCleanup => {
+                if !super::disk_cleanup::windows_old_present() {
+                    return Ok("No previous Windows installation (Windows.old) found.".to_string());
+                }
+                if !crate::windows::is_elevated_windows() {
+                    return Err(PlatformError::ElevationRequired(
+                        "Administrator privileges are required to remove Windows.old.".to_string(),
+                    ));
+                }
+                let purge = super::disk_cleanup::volume_cache_purge(
+                    super::disk_cleanup::VolumeCacheKind::PreviousInstallations,
+                    &|| false,
+                )?;
+                match purge.status {
+                    super::disk_cleanup::VolumeCachePurgeStatus::Completed
+                    | super::disk_cleanup::VolumeCachePurgeStatus::Partial => Ok(format!(
+                        "Removed previous Windows installation via Windows Disk Cleanup COM ({} freed).",
+                        format_size(purge.released_bytes)
+                    )),
+                    super::disk_cleanup::VolumeCachePurgeStatus::NothingToPurge => {
+                        Ok("No previous Windows installation files to purge.".to_string())
+                    }
+                    other => Err(PlatformError::OperationFailed(format!(
+                        "Previous Installations COM cleanup finished with status {:?}",
+                        other
+                    ))),
+                }
+            }
+
+            MaintenanceTaskKind::DriverStorePrune => {
+                if !crate::windows::is_elevated_windows() {
+                    return Err(PlatformError::ElevationRequired(
+                        "Administrator privileges are required to prune superseded driver packages."
+                            .to_string(),
+                    ));
+                }
+                Err(PlatformError::OperationFailed(
+                    "Use freemydisk-core DriverStore pruner for interactive driver selection."
+                        .to_string(),
+                ))
+            }
+
+            MaintenanceTaskKind::CreateRestorePoint => {
+                let outcome =
+                    super::disk_cleanup::create_restore_point("DiskSpace before system cleanup")?;
+                match outcome {
+                    super::disk_cleanup::RestorePointOutcome::Created => Ok(
+                        "Windows System Restore point created successfully.".to_string(),
+                    ),
+                    super::disk_cleanup::RestorePointOutcome::NotCreated => Ok(
+                        "Restore point was skipped by Windows (System Restore may be disabled or a point was already created in the last 24 hours)."
+                            .to_string(),
+                    ),
+                }
             }
 
             MaintenanceTaskKind::SystemIntegrityRepair => {

@@ -1,260 +1,99 @@
-<div align="center">
+# DiskSpace (Windows Rust Disk Cleaner & Developer Storage Optimizer)
 
-<img src="docs/media/banner.svg" alt="FreeMyDisk — reclaim gigabytes on Windows, safely" width="100%" />
+Нативная утилита для Windows 10/11 (Rust + Tauri 2 + React 19 + Tailwind 4) для безопасной очистки диска `C:`, рабочих дисков `D:`/`G:`, артефактов сборок AI-агентов, системных кэшей и междисковых дублей пакетов. Полная русская локализация (`ru` по умолчанию).
 
-<br />
+## Основные возможности
 
-### Your drive is full of things you don't need.<br />FreeMyDisk finds them, explains them, and frees the space — without ever risking the things you do need.
+- **Безопасная очистка артефактов проектов и Git worktree:**
+  - Встроенный бинарный парсер `.git/index` (v2/v3/v4) + `.gitignore` + поддержка linked worktree (`gitdir:` / `commondir`).
+  - 7 тиров безопасности (`junk` → `cold` → `idle` → `warm` → `hot` → `review` → `protected`), проверка сигнатуры `CACHEDIR.TAG`, защита активных блокировок (`.git/index.lock`, `.cargo-lock`), резервное копирование `.env*` перед очисткой worktree.
+- **Глубокая очистка диска `C:`:**
+  - Очистка `WinSxS` и `Windows.old` через нативные Windows COM-обработчики (`IEmptyVolumeCache` / `IEmptyVolumeCache2`) с верификацией освобождённых байт и фоллбэком на `DISM /Online /Cleanup-Image /StartComponentCleanup`.
+  - Создание штатной точки восстановления Windows через `SRSetRestorePointW`.
+  - Сканер и безопасное удаление устаревших сторонних драйверов (`DriverStore` через `pnputil /delete-driver`, никогда не передаёт `/force`, всегда сохраняет новейшую и активную версию).
+  - Детектор осиротевших и устаревших версий IDE (JetBrains, Cursor, Windsurf, VSCodium).
+  - Динамический сканер старых версий Squirrel-приложений (`%LOCALAPPDATA%\<App>\app-*` рядом с `Update.exe`, всегда сохраняя последнюю) + правила `SquirrelTemp`, `Crashpad`, шейдеры GPU (`D3DSCache`, `NVIDIA\DXCache/GLCache/ComputeCache`, `AMD`, `Intel`), расширенные кэши Chromium/Electron (`GPUCache`, `DawnCache`, `DawnGraphiteCache`, `DawnWebGPUCache`, `Code Cache`, `Cache_Data`).
+- **Перенос тяжёлых кэшей с `C:` на `D:`/`G:` через NTFS Junction + перенос WSL2:**
+  - Атомарная проверка блокировки (переименование) → копирование без следования ссылкам → сверка файлов и байт → создание NTFS Junction (`mklink /J`) → удаление исходника (полный откат при любой ошибке). Поддерживаются `.cargo`, `.rustup`, `pnpm\store`, `npm-cache`, `uv`, `pip`, `ms-playwright`, `.nuget`, `.gradle`, `.ollama`, `.cache\huggingface`, `Android\Sdk`, а также `AntigravityProfiles\*`.
+  - Штатный перенос дистрибутивов WSL2 (`wsl --manage <name> --move <dest>`) и сжатие `.vhdx`.
+- **Междисковый поиск дублей пакетов и кэшей (`C:` ↔ `D:` ↔ `G:`):**
+  - Уровень 1: дубли глобальных кэшей между основным профилем, `AntigravityProfiles\*` и дисками `D:`/`G:`.
+  - Уровень 2: дубли пакетов `node_modules` (`name@version`), сборок Rust `target/` и Python `.venv` с честной дедупликацией NTFS hardlinks по `(device_id, file_index)`.
+- **Оптимизация Windows и отзывчивость разработчика (с Undo):**
+  - **«Отзывчивость и RAM»:** живой индикатор Memory Pressure (`K32GetPerformanceInfo` + PDH `Pages Input/sec`), безопасный сброс рабочих наборов RAM (`K32EmptyWorkingSet` только для процессов текущего пользователя/сеанса с исключением активного окна), сброс страничного кэша WSL2 и обратимые твики с журналом отката Undo (`.wslconfig` `autoMemoryReclaim=dropCache` + `sparseVhd=true`, `files.watcherExclude`/`search.exclude`/`maxTsServerMemory: 4096` для VS Code/Cursor/Windsurf/VSCodium, схема питания, анимации окон, прозрачность).
+  - **«Службы, сироты и порты»:** охотник за «сиротами» AI-агентов/MCP/LSP/dev (умерший или переиспользованный родительский PID), менеджер TCP-портов разработки (`GetExtendedTcpTable` IPv4+IPv6) и управление фоновыми службами Windows с жёсткой защитой критических служб на бэкенде.
+  - **«Ускорение загрузки Windows»:** диагностика замедлителей старта из журнала `Diagnostics-Performance` (Event ID 100–109), детектор битых записей автозагрузки, управление задачами Microsoft Store (MSIX), отложенный запуск через Планировщик `\DiskSpace\` (без фоновых демонов), сторонние задачи планировщика и перевод сторонних служб в `Delayed Start` с журналом Undo.
+  - **«Реестр, безопасность и здоровье дисков»:** консервативная чистка реестра (только осиротевшие не-MSI `Uninstall`, `App Paths` и `SharedDLLs` вне `C:\Windows` с обязательным `reg.exe export`), 31 проверка безопасности Windows с журналом Undo (`current == applied`) и диагностика здоровья SSD/HDD (SMART/NVMe Wear, температура, ошибки, `FSCTL_IS_VOLUME_DIRTY`).
 
-<br />
+## Центр рекомендаций
 
-<a href="https://github.com/fzihak/FreeMyDisk/releases/latest/download/FreeMyDisk-Setup-x64.exe"><img src="docs/media/buttons/download-windows.svg" alt="Download FreeMyDisk for Windows" height="84" /></a>
+Откройте «Глубокая очистка → Рекомендации → Проверить Windows». [Центр рекомендаций](docs/windows-recommendations.md) показывает причины риска, системные оценки Windows и данные последних проверок дисков и профилей. Проверка работает в режиме чтения. Если права ограничены, недоступные показатели отмечены отдельно.
 
-<a href="#-see-it-in-action"><img src="docs/media/buttons/watch-demo.svg" alt="Watch the demo" height="52" /></a>
-<a href="#-safe-by-design-not-by-promise"><img src="docs/media/buttons/why-safe.svg" alt="Why it's safe" height="52" /></a>
-<a href="#-power-users-the-cli"><img src="docs/media/buttons/cli.svg" alt="Command line" height="52" /></a>
-<a href="#-add-a-cleanup-rule-in-20-lines"><img src="docs/media/buttons/add-rule.svg" alt="Add a rule" height="52" /></a>
+## Профили и агенты
 
-<br />
+Откройте **Глубокая очистка → Профили и агенты → Проверить профили**. При необходимости укажите папки проектов через точку с запятой, например `D:\Projects; G:\work`. Раздел работает в режиме просмотра. В нём нет команды удаления или завершения процессов.
 
-<img src="docs/media/buttons/tech.svg" alt="Rust · Tauri 2 · React 19 · Windows 10 / 11 · GPL-3.0 · No telemetry" height="40" />
+- Выберите период 14, 21, 30, 60 или 90 дней. Аудит учитывает самую позднюю дату создания или изменения файлов. Старый архив мог появиться на диске сегодня. Дата записи не показывает последнее чтение.
+- Вкладка «На проверку» отличает старые даты от периода без изменений между замерами. Чтобы увидеть рост журналов, повторите аудит после рабочей смены. Для наблюдения за две недели нужен исходный замер и повторный через две недели. Между запусками программа не отслеживает события.
+- Вкладка «Среды» показывает версии Node.js и Rust, образы Android SDK, Docker и инструменты. Подробности о проверках и ограничениях приведены в [описании аудита](docs/profile-audit.md).
 
-<a href="https://www.producthunt.com/products/freemydisk"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/media/buttons/product-hunt-dark.svg" /><img src="docs/media/buttons/product-hunt-light.svg" alt="Follow FreeMyDisk on Product Hunt" height="40" /></picture></a>
+## Куда уходит место
 
-**[Website](https://freemydisk.xyz)** · [Documentation](https://freemydisk.xyz/docs) · [Disk cleanup guides](https://freemydisk.xyz/blog) · [Changelog](https://freemydisk.xyz/changelog)
+Для [сравнения по дням](docs/drive-trends.md) нажмите «Все несъёмные диски». Повторите проверку после рабочей смены. Фильтр «Разработка» позволяет искать инструмент по названию, например Rust, Python или Android. Динамика занятого места берётся из показаний ОС. Размеры отдельных папок могут пересекаться.
 
-</div>
+В «Глубокой очистке» откройте «Куда уходит место». Для быстрой проверки укажите папку, например `G:\uch-wt`, или выберите диск. Полный проход всех несъёмных томов идёт последовательно. Откройте фильтр Git worktree, выберите период без изменений и нажмите «Сверить с индексом Git». Сверка по именам, времени и размеру показывает возможные расхождения. Отдельная проверка Git показывает подготовленные изменения, наличие коммитов вне известных удалённых веток и вхождение HEAD в историю основной ветки. Доступность этих сведений зависит от локальных ссылок и версии Git. Содержимое рабочих файлов может отличаться даже при совпадении размера и времени.
 
----
+«Проверить артефакты» запускает отдельный поиск внутри проекта. Деревья Git целиком из обзора не удаляются. «Оценка очистки Windows» запрашивает объёмы у системных обработчиков. Если прав недостаточно, интерфейс показывает это отдельно. Общая занятость берётся у Windows, суммы файлов и папок могут пересекаться.
 
-## 🎬 See it in action
+## Поиск временных файлов разработки
 
-<div align="center">
+В «Глубокой очистке» откройте «Артефакты проектов и Git Worktree». Выберите диск или введите путь к папке. Для мелких кэшей установите порог 1 КБ. По умолчанию он составляет 5 МБ на один артефакт. Один проект может попасть сразу в несколько фильтров. Папка зависимостей и кэш внутри неё учитываются один раз.
 
-<img src="docs/media/demo.webp" alt="FreeMyDisk demo: scanning junk, finding large files and duplicates, switching themes" width="100%" />
+Сканер загружает 45 правил проектов. Дополнительные маркеры и каталоги перечислены в таблице. Учитываются существующие каталоги по указанным путям, пользовательские пути из конфигурационных файлов не вычисляются.
 
-<sub>Scan 122 cleanup rules → review what was found → find large files and duplicates → switch themes. Large Files and Duplicates show sample data in this clip.</sub>
+| Инструмент | Маркер проекта | Что ищет DiskSpace |
+|---|---|---|
+| [Deno](https://docs.deno.com/runtime/reference/deno_json/) | `deno.json`, `deno.jsonc`, `deno.lock` | `node_modules` |
+| [Yarn](https://yarnpkg.com/configuration/yarnrc) | `yarn.lock`, `.yarnrc.yml` | `.yarn/cache` с ручной проверкой |
+| [Nx](https://nx.dev/docs/reference/nx/migrations) | `nx.json` | `.nx/cache` |
+| [Nox](https://nox.thea.codes/en/stable/usage.html) | `noxfile.py` | `.nox` |
+| [pytest](https://docs.pytest.org/en/stable/reference/customize.html) | `pytest.ini`, `.pytest.ini`, `pytest.toml`, `.pytest.toml` | `.pytest_cache` |
+| [Ruff](https://docs.astral.sh/ruff/settings/) | `ruff.toml`, `.ruff.toml` | `.ruff_cache` |
+| [Elm](https://github.com/elm/compiler/blob/main/installers/mac/README.md) | `elm.json` | `elm-stuff` |
+| [Gleam](https://gleamdoc.hexdocs.pm/) | `gleam.toml` | `build/packages` |
+| [Zig](https://ziglang.org/intro/build-system/) | `build.zig` | `.zig-cache`, `zig-cache`, `zig-out` |
+| [.NET](https://learn.microsoft.com/en-us/dotnet/articles/core/project-sdk/overview) | в том числе `.fsproj` и `.vbproj` | `bin`, `obj`, `packages`, `.vs` |
 
-</div>
+В разделе дублей пакетов проверяются 22 типа глобальных кэшей и хранилищ. Порог составляет 5 МБ на каталог. В «Кэши в одном месте» видны пути и размеры одиночных экземпляров. Они исключены из очистки дублей. Совпадение типа кэша в двух профилях не гарантирует одинаковый состав. Новые типы глобальных кэшей доступны только для просмотра.
 
----
+Команда `target\release\freemydisk-cli.exe artifacts --roots D:\Projects --min-size 1 --format json` возвращает отчёт. Параметр `--clean` ограничен автоматически выбранными объектами уровней `junk` и `cold`. Объекты, требующие проверки, можно выбрать вручную в приложении.
 
-## ✨ Why FreeMyDisk?
-
-<table>
-<tr>
-<td width="50%" valign="top">
-
-### 🛡️ Safe by default
-Everything goes to the **Recycle Bin** first. Every deletion is written to a **crash-safe journal** *before* it happens. System folders, files in use, and anything changed in the last 24 hours are left alone.
-
-</td>
-<td width="50%" valign="top">
-
-### ⚡ Fast, because it's Rust
-A full scan of **122 cleanup rules takes ~9 s**. Large files across 5 drives in **under a minute**. Duplicates are confirmed with **BLAKE3** after cheap size and sample checks, so it only reads what it has to.
-
-</td>
-</tr>
-<tr>
-<td width="50%" valign="top">
-
-### 🔍 It tells you what — and why
-No mystery "registry issues found!". Every item shows what it is, which app owns it, whether it's safe to remove, and why something couldn't be cleaned (in use, needs administrator, protected).
-
-</td>
-<td width="50%" valign="top">
-
-### 🔒 Private and open
-**No accounts, no ads, no telemetry.** The only network request is the optional update check against this repository. Updates are **signed**, and the app verifies every download against its built-in key before it installs.
-
-</td>
-</tr>
-</table>
-
----
-
-## 🧰 Everything in one place
-
-| | Tool | What it does |
-| :---: | :--- | :--- |
-| 🏠 | **Dashboard** | Drive health at a glance, one-click **Clean Now** that only takes what can succeed right now, Recycle Bin, memory, and low-space rescue. |
-| 🧹 | **Deep Cleanup** | **122 rules** for Windows, browsers, apps, developer tools and AI caches — each with risk level, owner app and size. Developer project artifacts (`node_modules`, `target`, build caches) and AI model caches have their own views. |
-| 🗺️ | **Space Visualizer** | Interactive treemap of any drive or folder, plus a list of the heaviest folders. |
-| 📦 | **Large Files** | Finds the biggest files on every drive, sorted and filterable. System files (`pagefile.sys`, `hiberfil.sys`) and app data are never offered. |
-| 👯 | **Duplicates** | Byte-identical duplicates with a keep/delete choice per copy. Hard links count as 0 bytes saved, and it never removes every copy. |
-| 🕶️ | **Privacy Cleaner** | Browser history, cookies, caches and sessions, grouped per browser, with a cookie whitelist for the sites you want to stay signed in to. |
-| 🧩 | **Apps & Leftovers** | Uninstall apps (desktop and Store) and hunt the files and registry keys they leave behind. |
-| 🚀 | **Startup Apps** | See every startup entry with its boot impact; turn things off safely. |
-| 🔧 | **Maintenance & Optimizer** | Repair caches, DNS, search index and Windows Update; manage hibernation, Storage Sense, WSL and Docker disks. |
-| 🆘 | **Emergency Rescue** | When a drive is nearly full: one guided run that frees space fast — with every step shown before it starts. |
-| 🧾 | **Audit Log** | Every operation and its result, plus files queued for deletion on the next restart. |
-
-<details>
-<summary><b>📸 Screenshots</b></summary>
-<br />
-
-| Dashboard (dark) | Dashboard (light) |
-| :---: | :---: |
-| <img src="docs/media/screens/dashboard-dark.png" alt="Dashboard, dark theme" /> | <img src="docs/media/screens/dashboard-light.png" alt="Dashboard, light theme" /> |
-| **Deep Cleanup** | **Large Files** |
-| <img src="docs/media/screens/deep-cleanup.png" alt="Deep Cleanup" /> | <img src="docs/media/screens/large-files.png" alt="Large Files" /> |
-| **Duplicates** | **Privacy Cleaner** |
-| <img src="docs/media/screens/duplicates.png" alt="Duplicate Files" /> | <img src="docs/media/screens/privacy.png" alt="Privacy Cleaner" /> |
-| **Startup Apps** | **Settings** |
-| <img src="docs/media/screens/startup.png" alt="Startup Apps" /> | <img src="docs/media/screens/settings.png" alt="Settings" /> |
-
-</details>
-
----
-
-## 🛡️ Safe by design, not by promise
-
-Most cleaners ask you to trust them. FreeMyDisk is built so that a bug, a crash or a misclick can't cost you your files:
-
-| Guarantee | How |
-| :--- | :--- |
-| **Recycle Bin first** | User-facing deletions go to the Recycle Bin. If that fails, the file is **kept and flagged** — never silently deleted permanently. |
-| **Crash-safe journal** | Each deletion is recorded in an SQLite WAL journal *before* it touches the disk. An interrupted cleanup is detected and recovered on the next start. |
-| **Protected paths** | Windows, Program Files, user hives and FreeMyDisk itself are behind a non-bypassable protected-path registry. |
-| **Nothing in use** | Files held open by a running app are skipped; caches of running browsers are flagged with *"close Chrome to clean"*. |
-| **Recent files are kept** | Temp and dump cleaning skips anything modified in the last 24 hours. |
-| **Real sizes** | Duplicates and plans deduplicate by physical file identity — hard links never inflate "space saved". |
-| **Least privilege** | Runs as a normal user. Admin-only tasks go through a small allow-listed helper behind the Windows UAC prompt. |
-| **Signed updates** | Updates are offered, never forced. Downloads are verified against the app's built-in public key before they install. |
-
----
-
-## ⬇️ Install
-
-1. **[Download FreeMyDisk-Setup-x64.exe](https://github.com/fzihak/FreeMyDisk/releases/latest/download/FreeMyDisk-Setup-x64.exe)** — always the newest version. (Older versions and release notes: [all releases](https://github.com/fzihak/FreeMyDisk/releases).)
-2. Run it. Install for just you, or for all users.
-3. That's it — FreeMyDisk tells you when a new version is out and updates itself after you say yes.
-
-**Requirements:** Windows 10 or 11 (64-bit) with WebView2 (already part of current Windows).
-
-<details>
-<summary><b>Verify your download</b></summary>
-<br />
-
-Compare the installer's SHA-256 with the value listed in the [release notes](https://github.com/fzihak/FreeMyDisk/releases/latest):
+## Сборка и тесты
 
 ```powershell
-Get-FileHash .\FreeMyDisk-Setup-x64.exe -Algorithm SHA256
+# Frontend (Vitest + TypeScript + Vite)
+pnpm install --frozen-lockfile
+pnpm test
+pnpm build
+
+# Rust workspace (все 5 крейтов)
+cargo test --workspace
+
+# Сборка релизных хелперов (freemydisk-elevated + freemydisk-cli)
+pnpm build:helpers
 ```
 
-</details>
+## Лицензия и атрибуция
 
----
+Распространяется под лицензией **GPL-3.0-only** ([`LICENSE`](LICENSE)).
 
-## 💻 Power users: the CLI
-
-The installer ships `freemydisk-cli.exe` — the same engine, scriptable, with `text`, `json` and `csv` output.
-
-```powershell
-freemydisk-cli scan --category browser            # what can be cleaned, per rule
-freemydisk-cli clean --dry-run                    # show exactly what would happen
-freemydisk-cli clean --category development --yes # clean dev caches, no prompt
-freemydisk-cli large-files --min-size 500 --limit 20
-freemydisk-cli duplicates --roots "D:\Photos" --min-size 5
-freemydisk-cli analyze --path "D:\Projects" --depth 3
-freemydisk-cli maintenance --list
-freemydisk-cli vitals --format json
-```
-
-Also available: `artifacts`, `heavy-folders`, `apps`, `privacy`, `startup`, `rescue` and `virtualization`. Run `freemydisk-cli <command> --help` for details.
-
----
-
-## 🧩 Add a cleanup rule in 20 lines
-
-Rules are plain TOML — no code, no rebuild of the engine logic. This is the real rule for Spotify:
-
-```toml
-[rule]
-id = "windows_application_spotify_cache"
-name = "Spotify Media & Storage Cache"
-category = "application"
-risk = "safe"
-verified_rebuildable = true
-description = "Cached streamed audio chunks and offline artwork stored by Spotify"
-platform = "windows"
-locking_processes = ["spotify.exe"]       # skipped while Spotify is running
-
-[applicability]
-conditions = [{ type = "path_exists", path = "${local_app_data}/Spotify/Data" }]
-
-[targets]
-paths = [{ path = "${local_app_data}/Spotify/Data/*", matcher = "glob" }]
-
-[disposal]
-default_action = "permanent"
-protect_subpaths = ["*/Users/*"]
-```
-
-Drop a file into [`src-tauri/crates/freemydisk-core/rules/`](src-tauri/crates/freemydisk-core/rules) and open a pull request. Your favourite app's cache could be rule #123.
-
----
-
-## 🏗️ How it's built
-
-<p align="center"><img src="docs/media/architecture.svg" alt="Architecture: React UI and Tauri host on top of the Rust core engine, CLI, platform layer and UAC helper" width="100%" /></p>
-
-| Layer | Tech |
-| :--- | :--- |
-| Engine | Rust 2021 · rayon · BLAKE3 · rusqlite (WAL) · Win32 APIs |
-| App | Tauri 2 · React 19 · TypeScript · Tailwind CSS 4 · Zustand |
-| Quality | `cargo clippy -D warnings` · Rust integration tests · Vitest · CI on every PR |
-| Supply chain | Actions pinned to commit SHAs · protected release environment · signed updates · build attestations |
-
-<details>
-<summary><b>Build from source</b></summary>
-<br />
-
-```powershell
-git clone https://github.com/fzihak/FreeMyDisk.git
-cd FreeMyDisk
-pnpm install
-pnpm tauri dev          # run the app
-cargo test --workspace  # Rust tests
-pnpm test               # UI tests
-pnpm build:bundle       # Windows installer (NSIS)
-```
-
-Needs Rust (stable), Node.js 20+, pnpm 9+ and the Visual Studio C++ build tools.
-
-</details>
-
----
-
-## 🗺️ Roadmap
-
-- [x] Windows 10 / 11 release with signed in-app updates
-- [x] 122 cleanup rules incl. developer and AI caches
-- [ ] `winget install FreeMyDisk`
-- [ ] Scheduled background cleaning
-- [ ] macOS and Linux
-- [ ] More languages for the UI (9 already included — help translating!)
-
----
-
-## 🤝 Contributing
-
-Bug reports, rules and translations are all very welcome. Start with [CONTRIBUTING.md](CONTRIBUTING.md), or [open an issue](https://github.com/fzihak/FreeMyDisk/issues/new). Questions and ideas go to [Discussions](https://github.com/fzihak/FreeMyDisk/discussions), and the full documentation lives in the [Wiki](https://github.com/fzihak/FreeMyDisk/wiki).
-
-If FreeMyDisk freed some space for you, a star or a follow on Product Hunt helps other people find it:
-
-<a href="https://github.com/fzihak/FreeMyDisk/stargazers"><img src="docs/media/buttons/star.svg" alt="Star FreeMyDisk on GitHub" height="52" /></a>
-<a href="https://www.producthunt.com/products/freemydisk"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/media/buttons/product-hunt-dark.svg" /><img src="docs/media/buttons/product-hunt-light.svg" alt="Follow FreeMyDisk on Product Hunt" height="52" /></picture></a>
-
-<a href="https://star-history.com/#fzihak/FreeMyDisk&Date">
-  <img src="https://api.star-history.com/svg?repos=fzihak/FreeMyDisk&type=Date" alt="Star history" width="600" />
-</a>
-
----
-
-<div align="center">
-
-**[GPL-3.0](LICENSE)** · Name and logo use: [TRADEMARK.md](TRADEMARK.md) · Made by [@fzihak](https://github.com/fzihak)
-
-</div>
+DiskSpace является независимым форком с модификациями на базе:
+- [`fzihak/FreeMyDisk`](https://github.com/fzihak/FreeMyDisk) (GPL-3.0) — базовое ядро, анализатор диска, виртуализация, UI-каркас (имя и логотип FreeMyDisk не используются в соответствии с `TRADEMARK.md`).
+- Отдельные модули и алгоритмы адаптированы с сохранением уведомлений об авторских правах из проектов с открытой лицензией MIT / GPL-3.0:
+  - [`SSujitX/pc-toolkit-pro`](https://github.com/SSujitX/pc-toolkit-pro) (MIT) — COM `IEmptyVolumeCache2`, `SRSetRestorePointW`, консервативная чистка реестра с `reg export`, 31 проверка безопасности Windows с журналом Undo.
+  - [`TriptoAfsin/dev-cleaner`](https://github.com/TriptoAfsin/dev-cleaner) (MIT) — локаленезависимый парсер `pnputil`, службы с защитой критических, «сироты» AI/dev, TCP-порты, Memory Pressure и обратимые твики отзывчивости (`.wslconfig`, JSONC IDE, питание, анимации).
+  - [`ailazytech/disk-cleaner`](https://github.com/ailazytech/disk-cleaner) (MIT) — диагностика загрузки из Event Log, отложенный запуск через Task Scheduler, Store-задачи, сторонние задачи и Delayed Start служб.
+  - [`harry0703/MangoDisk`](https://github.com/harry0703/MangoDisk) (GPL-3.0) — безопасный `EmptyWorkingSet` с проверкой SID/сеанса и защитой активного окна.
+  - [`nickshui/Win-Top`](https://github.com/nickshui/Win-Top) (MIT — подтверждено автором) — диагностика здоровья SSD/NVMe.
+  - [`morajabi/poo`](https://github.com/morajabi/poo) (MIT) — концепция 7 тиров безопасности и бэкап worktree.
+  - [`PooryaShadfar/Windows-Disk-Sweep`](https://github.com/PooryaShadfar/Windows-Disk-Sweep) (MIT) — паттерн безопасного переноса каталогов через NTFS Junction и SMART-диагностика.

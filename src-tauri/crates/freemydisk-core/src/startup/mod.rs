@@ -1,3 +1,12 @@
+pub mod boot_optimizer;
+pub use boot_optimizer::{
+    delay_startup_item, get_boot_optimizer_overview, list_delayable_third_party_services,
+    list_store_startup_tasks, list_third_party_logon_tasks, scan_broken_startup_entries,
+    set_service_delayed_mode, toggle_store_startup_task, toggle_third_party_sched_task,
+    undo_boot_change, BootChangeRecord, BootOptimizerOverview, BootTimingRecord,
+    BrokenStartupEntry, DelayableService, SlowBootCulprit, StoreStartupTask, ThirdPartySchedTask,
+};
+
 use freemydisk_platform::{get_platform, PlatformStartup, RawStartupEntry};
 use serde::{Deserialize, Serialize};
 
@@ -63,9 +72,13 @@ impl StartupService {
         Ok(items)
     }
 
-    pub fn toggle_startup_item(&self, item_id: &str, enable: bool) -> Result<(), String> {
+    pub fn toggle_startup_item(
+        &self,
+        item_id: &str,
+        enable: freemydisk_platform::SettingState,
+    ) -> Result<(), String> {
         // Enforce safety invariant: critical system items cannot be disabled
-        if !enable {
+        if !enable.is_enabled() {
             let items = self.list_startup_items()?;
             if let Some(target) = items.iter().find(|i| i.id == item_id) {
                 if target.is_critical {

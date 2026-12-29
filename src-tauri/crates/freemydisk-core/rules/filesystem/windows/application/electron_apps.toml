@@ -18,7 +18,17 @@ conditions = [
 [targets]
 paths = [
     { path = "${app_data}/*/GPUCache/*", matcher = "glob" },
-    { path = "${local_app_data}/*/GPUCache/*", matcher = "glob" }
+    { path = "${local_app_data}/*/GPUCache/*", matcher = "glob" },
+    { path = "${app_data}/*/DawnCache/*", matcher = "glob" },
+    { path = "${local_app_data}/*/DawnCache/*", matcher = "glob" },
+    { path = "${app_data}/*/DawnGraphiteCache/*", matcher = "glob" },
+    { path = "${local_app_data}/*/DawnGraphiteCache/*", matcher = "glob" },
+    { path = "${app_data}/*/DawnWebGPUCache/*", matcher = "glob" },
+    { path = "${local_app_data}/*/DawnWebGPUCache/*", matcher = "glob" },
+    { path = "${app_data}/*/Code Cache/*", matcher = "glob" },
+    { path = "${local_app_data}/*/Code Cache/*", matcher = "glob" },
+    { path = "${app_data}/*/Cache/Cache_Data/*", matcher = "glob" },
+    { path = "${local_app_data}/*/Cache/Cache_Data/*", matcher = "glob" }
 ]
 
 [disposal]

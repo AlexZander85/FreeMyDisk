@@ -1,7 +1,9 @@
 import React, { useEffect, useState, useMemo } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { useScanOperation } from "@/hooks/useScanOperation";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { TreemapCanvas, StorageTreeNode } from "@/components/storage/TreemapCanvas";
+import { SpaceChangesView } from "@/components/storage/SpaceChangesView";
 import { useI18nStore } from "@/i18n";
 import { useScanProgress, useScanProgressStore } from "@/stores/scan-progress-store";
 import { WinUIButton } from "@/components/winui/WinUIButton";
@@ -163,19 +165,27 @@ const HeavyFolderItem: React.FC<{
   );
 };
 
-export const StoragePage: React.FC = () => {
-  const { t } = useI18nStore();
+export const StoragePage: React.FC<{
+  initialDrive?: string;
+  autoScan?: boolean;
+  navNonce?: number;
+}> = ({ initialDrive, autoScan, navNonce }) => {
+  const { t, locale } = useI18nStore();
+  const ru = locale === "ru";
   const [volumes, setVolumes] = useState<StorageVolumeInfo[]>([]);
   const [selectedVolume, setSelectedVolume] = useState<string>("");
   const [treeData, setTreeData] = useState<StorageTreeNode | null>(null);
-  const [scanning, setScanning] = useState<boolean>(false);
+  const storage = useScanOperation("storage");
+  const { scanning } = storage;
   const [maxDepth, setMaxDepth] = useState<number>(3);
   const [currentPath, setCurrentPath] = useState<string>("");
-  const [activeTab, setActiveTab] = useState<"treemap" | "heavy">("treemap");
+  const [activeTab, setActiveTab] = useState<"treemap" | "heavy" | "changes">("treemap");
+  const [snapshotRefreshToken, setSnapshotRefreshToken] = useState<number>(0);
 
   // Heavy folders state
   const [heavyResult, setHeavyResult] = useState<HeavyFoldersScanResult | null>(null);
-  const [scanningHeavy, setScanningHeavy] = useState<boolean>(false);
+  const heavy = useScanOperation("heavy_folders");
+  const { scanning: scanningHeavy } = heavy;
   const [heavyThreshold, setHeavyThreshold] = useState<number>(1024 * 1024 * 1024); // 1 GB default
 
   // Drill-down breadcrumb stack
@@ -200,8 +210,13 @@ export const StoragePage: React.FC = () => {
         const vols = await invoke<StorageVolumeInfo[]>("get_storage_volumes");
         setVolumes(vols);
         if (vols.length > 0) {
-          setSelectedVolume(vols[0].mount_point);
-          setCurrentPath(vols[0].mount_point);
+          const drivePrefix = initialDrive?.slice(0, 2).toUpperCase();
+          const matched = drivePrefix
+            ? vols.find((v) => v.mount_point.slice(0, 2).toUpperCase() === drivePrefix)
+            : undefined;
+          const targetVol = matched ? matched.mount_point : vols[0].mount_point;
+          setSelectedVolume(targetVol);
+          setCurrentPath(initialDrive || targetVol);
         }
       } catch (e) {
         console.error("Failed to load storage volumes:", e);
@@ -225,51 +240,48 @@ export const StoragePage: React.FC = () => {
   const handleScan = async (path?: string, depth = maxDepth) => {
     const target = path || currentPath || selectedVolume;
     if (!target) return;
-    setScanning(true);
+    const scan = storage.begin();
     try {
       const res = await invoke<StorageTreeNode>("scan_directory_storage", {
         path: target,
         maxDepth: depth,
       });
+      if (!scan.isCurrent()) return;
       setTreeData(res);
       setDrilldownNode(res);
       setDrillStack([res]);
       setFilterQuery("");
+      setSnapshotRefreshToken((n) => n + 1);
     } catch (e) {
       console.error("Failed to scan directory:", e);
     } finally {
-      setScanning(false);
+      scan.finish();
     }
   };
 
-  const handleCancelScan = async () => {
-    try {
-      await Promise.all([
-        invoke("cancel_active_scan", { kind: "storage" }),
-        invoke("cancel_active_scan", { kind: "heavy_folders" }),
-      ]);
-    } catch (e) {
-      console.error("Failed to cancel scan:", e);
-    } finally {
-      setScanning(false);
-      setScanningHeavy(false);
+  useEffect(() => {
+    if (initialDrive && autoScan) {
+      setCurrentPath(initialDrive);
+      setActiveTab("treemap");
+      void handleScan(initialDrive);
     }
-  };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialDrive, autoScan, navNonce]);
 
   const handleScanHeavy = async (threshold = heavyThreshold) => {
     const target = selectedVolume || currentPath;
     if (!target) return;
-    setScanningHeavy(true);
+    const scan = heavy.begin();
     try {
       const res = await invoke<HeavyFoldersScanResult>("scan_heavy_folders", {
         root: target,
         minSizeBytes: threshold,
       });
-      setHeavyResult(res);
+      if (scan.isCurrent()) setHeavyResult(res);
     } catch (e) {
       console.error("Failed to scan heavy folders:", e);
     } finally {
-      setScanningHeavy(false);
+      scan.finish();
     }
   };
 
@@ -384,6 +396,7 @@ export const StoragePage: React.FC = () => {
                 items={[2, 3, 4].map((d) => ({ id: String(d), label: <span className="font-ibm-mono">D{d}</span> }))}
                 value={String(maxDepth)}
                 onChange={(id) => {
+                  if (scanning) return;
                   const d = Number(id);
                   setMaxDepth(d);
                   handleScan(undefined, d);
@@ -419,6 +432,7 @@ export const StoragePage: React.FC = () => {
                 tabIndex={0}
                 aria-pressed={isSelected}
                 onClick={() => {
+                  if (scanning) return;
                   setSelectedVolume(v.mount_point);
                   setCurrentPath(v.mount_point);
                   handleScan(v.mount_point);
@@ -484,6 +498,10 @@ export const StoragePage: React.FC = () => {
               label: t.storage.viewHeavy,
               count: fill(t.storage.heavyAtLeast, { size: formatBytes(heavyThreshold) }),
             },
+            {
+              id: "changes" as const,
+              label: ru ? "Изменения объёма («Что выросло?»)" : "Space Changes",
+            },
           ]}
           value={activeTab}
           onChange={(id) => {
@@ -504,6 +522,7 @@ export const StoragePage: React.FC = () => {
               }))}
               value={String(heavyThreshold)}
               onChange={(id) => {
+                if (scanningHeavy) return;
                 const bytes = Number(id);
                 setHeavyThreshold(bytes);
                 handleScanHeavy(bytes);
@@ -514,13 +533,23 @@ export const StoragePage: React.FC = () => {
         )}
       </div>
 
-      {activeTab === "heavy" ? (
+      {activeTab === "changes" ? (
+        <SpaceChangesView
+          selectedRoot={selectedVolume || currentPath || "C:\\"}
+          onCaptureSnapshot={() => {
+            setActiveTab("treemap");
+            void handleScan(selectedVolume || currentPath);
+          }}
+          capturing={scanning}
+          refreshToken={snapshotRefreshToken}
+        />
+      ) : activeTab === "heavy" ? (
         scanningHeavy ? (
           <ScanProgressCard
             scanType="heavy_folders"
             title={t.storage.scanningHeavy}
             subtitle={fill(t.storage.scanDrive, { drive: selectedVolume || "C:\\" })}
-            onCancel={handleCancelScan}
+            onCancel={heavy.cancel}
           />
         ) : (
           <Card padded={false} className="overflow-hidden">
@@ -576,7 +605,7 @@ export const StoragePage: React.FC = () => {
           scanType="storage"
           title={t.storage.scanningVisual}
           subtitle={fill(t.storage.scanPath, { path: currentPath })}
-          onCancel={handleCancelScan}
+          onCancel={storage.cancel}
         />
       ) : !drilldownNode ? (
         <EmptyState
@@ -588,7 +617,7 @@ export const StoragePage: React.FC = () => {
               variant="primary"
               size="lg"
               onClick={() => handleScan()}
-              disabled={!currentPath}
+              disabled={scanning || !currentPath}
               icon={<Search20Regular className="w-4 h-4" />}
             >
               {t.storage.startTreemapScan}

@@ -16,6 +16,7 @@ fn broadcast_explorer_change(area: &str) {
     let mut area_wide = area.encode_utf16().collect::<Vec<_>>();
     area_wide.push(0);
     let mut result = 0_usize;
+    // SAFETY: The setting name stays terminated during the synchronous broadcast and result points to a usize.
     unsafe {
         SendMessageTimeoutW(
             HWND_BROADCAST,
@@ -39,6 +40,48 @@ fn hidden_cmd(prog: &str) -> std::process::Command {
     let mut cmd = std::process::Command::new(prog);
     cmd.creation_flags(CREATE_NO_WINDOW);
     cmd
+}
+
+fn set_hklm_filesystem_dword(value_name: &str, val: &str) -> Result<(), PlatformError> {
+    if crate::windows::is_elevated_windows() {
+        let ok = hidden_cmd("reg")
+            .args([
+                "add",
+                r"HKLM\SYSTEM\CurrentControlSet\Control\FileSystem",
+                "/v",
+                value_name,
+                "/t",
+                "REG_DWORD",
+                "/d",
+                val,
+                "/f",
+            ])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if ok {
+            return Ok(());
+        }
+        return Err(PlatformError::OperationFailed(format!(
+            "reg add HKLM\\...\\FileSystem\\{value_name} failed."
+        )));
+    }
+    let ps_cmd = format!(
+        "$p = Start-Process reg -ArgumentList @('add','HKLM\\SYSTEM\\CurrentControlSet\\Control\\FileSystem','/v','{value_name}','/t','REG_DWORD','/d','{val}','/f') -Verb RunAs -PassThru -Wait; exit $p.ExitCode"
+    );
+    let ok = hidden_cmd("powershell")
+        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps_cmd])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if ok {
+        Ok(())
+    } else {
+        Err(PlatformError::ElevationRequired(
+            "Administrator privileges were declined or failed to update HKLM FileSystem setting."
+                .to_string(),
+        ))
+    }
 }
 
 pub struct WindowsOptimizationHandler;
@@ -74,8 +117,11 @@ impl PlatformOptimization for WindowsOptimizationHandler {
         }
     }
 
-    fn set_hibernation_state(&self, enable: bool) -> Result<(), PlatformError> {
-        let arg = if enable { "on" } else { "off" };
+    fn set_hibernation_state(
+        &self,
+        enable: crate::traits::SettingState,
+    ) -> Result<(), PlatformError> {
+        let arg = if enable.is_enabled() { "on" } else { "off" };
 
         if crate::windows::is_elevated_windows() {
             let output = hidden_cmd("powercfg")
@@ -138,7 +184,10 @@ impl PlatformOptimization for WindowsOptimizationHandler {
         }
     }
 
-    fn set_storage_sense_state(&self, enable: bool) -> Result<(), PlatformError> {
+    fn set_storage_sense_state(
+        &self,
+        enable: crate::traits::SettingState,
+    ) -> Result<(), PlatformError> {
         let hkcu = RegKey::predef(HKEY_CURRENT_USER);
         let (key, _) = hkcu
             .create_subkey(
@@ -146,7 +195,7 @@ impl PlatformOptimization for WindowsOptimizationHandler {
             )
             .map_err(PlatformError::Io)?;
 
-        let val: u32 = if enable { 1 } else { 0 };
+        let val: u32 = if enable.is_enabled() { 1 } else { 0 };
         key.set_value("01", &val).map_err(PlatformError::Io)?;
 
         Ok(())
@@ -154,30 +203,11 @@ impl PlatformOptimization for WindowsOptimizationHandler {
 
     fn clean_delivery_optimization_cache(&self) -> Result<u64, PlatformError> {
         if crate::windows::is_elevated_windows() {
-            let _ = hidden_cmd("net").args(["stop", "dosvc"]).output();
-
-            let mut deleted_bytes = 0u64;
             let windir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".to_string());
             let do_path = PathBuf::from(windir).join(r"SoftwareDistribution\DeliveryOptimization");
-
-            if do_path.exists() {
-                if let Ok(entries) = std::fs::read_dir(&do_path) {
-                    for entry in entries.flatten() {
-                        let path = entry.path();
-                        if let Ok(meta) = path.metadata() {
-                            if meta.is_file() {
-                                deleted_bytes += meta.len();
-                                let _ = std::fs::remove_file(&path);
-                            } else if meta.is_dir() {
-                                let _ = std::fs::remove_dir_all(&path);
-                            }
-                        }
-                    }
-                }
-            }
-
-            let _ = hidden_cmd("net").args(["start", "dosvc"]).output();
-            return Ok(deleted_bytes);
+            return super::maintenance::with_stopped_service("dosvc", || {
+                super::privacy::purge_directory(&do_path, super::privacy::PurgeDepth::Recursive)
+            });
         }
 
         // Seamless elevation fallback: invoke cleanup with UAC elevation
@@ -351,14 +381,18 @@ impl PlatformOptimization for WindowsOptimizationHandler {
         })
     }
 
-    fn set_explorer_setting(&self, setting_key: &str, enable: bool) -> Result<(), PlatformError> {
+    fn set_explorer_setting(
+        &self,
+        setting_key: &str,
+        enable: crate::traits::SettingState,
+    ) -> Result<(), PlatformError> {
         let hkcu = RegKey::predef(HKEY_CURRENT_USER);
         match setting_key {
             "show_file_extensions" | "showFileExtensions" => {
                 let (key, _) = hkcu
                     .create_subkey(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced")
                     .map_err(PlatformError::Io)?;
-                let val: u32 = if enable { 0 } else { 1 };
+                let val: u32 = if enable.is_enabled() { 0 } else { 1 };
                 key.set_value("HideFileExt", &val)
                     .map_err(PlatformError::Io)?;
                 broadcast_explorer_change("ShellState");
@@ -367,7 +401,7 @@ impl PlatformOptimization for WindowsOptimizationHandler {
                 let (key, _) = hkcu
                     .create_subkey(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced")
                     .map_err(PlatformError::Io)?;
-                let val: u32 = if enable { 1 } else { 2 };
+                let val: u32 = if enable.is_enabled() { 1 } else { 2 };
                 key.set_value("Hidden", &val).map_err(PlatformError::Io)?;
                 broadcast_explorer_change("ShellState");
             }
@@ -375,7 +409,7 @@ impl PlatformOptimization for WindowsOptimizationHandler {
                 let (key, _) = hkcu
                     .create_subkey(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced")
                     .map_err(PlatformError::Io)?;
-                let val: u32 = if enable { 1 } else { 2 };
+                let val: u32 = if enable.is_enabled() { 1 } else { 2 };
                 key.set_value("LaunchTo", &val).map_err(PlatformError::Io)?;
                 broadcast_explorer_change("Policy");
             }
@@ -383,8 +417,8 @@ impl PlatformOptimization for WindowsOptimizationHandler {
                 let (key, _) = hkcu
                     .create_subkey(r"Software\Microsoft\Windows\CurrentVersion\Search")
                     .map_err(PlatformError::Io)?;
-                let bing_val: u32 = if enable { 0 } else { 1 };
-                let sugg_val: u32 = if enable { 1 } else { 0 };
+                let bing_val: u32 = if enable.is_enabled() { 0 } else { 1 };
+                let sugg_val: u32 = if enable.is_enabled() { 1 } else { 0 };
                 key.set_value("BingSearchEnabled", &bing_val)
                     .map_err(PlatformError::Io)?;
                 key.set_value("DisableSearchBoxSuggestions", &sugg_val)
@@ -392,7 +426,7 @@ impl PlatformOptimization for WindowsOptimizationHandler {
                 broadcast_explorer_change("SearchBox");
             }
             "classic_context_menu" | "classicContextMenu" => {
-                if enable {
+                if enable.is_enabled() {
                     let (key, _) = hkcu
                         .create_subkey(r"Software\Classes\CLSID\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}\InprocServer32")
                         .map_err(PlatformError::Io)?;
@@ -408,7 +442,7 @@ impl PlatformOptimization for WindowsOptimizationHandler {
                 let (key, _) = hkcu
                     .create_subkey(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced\TaskbarDeveloperSettings")
                     .map_err(PlatformError::Io)?;
-                let val: u32 = if enable { 1 } else { 0 };
+                let val: u32 = if enable.is_enabled() { 1 } else { 0 };
                 key.set_value("TaskbarEndTask", &val)
                     .map_err(PlatformError::Io)?;
                 broadcast_explorer_change("Policy");
@@ -417,7 +451,7 @@ impl PlatformOptimization for WindowsOptimizationHandler {
                 let (key, _) = hkcu
                     .create_subkey(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced")
                     .map_err(PlatformError::Io)?;
-                let val: u32 = if enable { 1 } else { 0 };
+                let val: u32 = if enable.is_enabled() { 1 } else { 0 };
                 key.set_value("ShowSecondsInSystemClock", &val)
                     .map_err(PlatformError::Io)?;
                 broadcast_explorer_change("ShellState");
@@ -426,40 +460,28 @@ impl PlatformOptimization for WindowsOptimizationHandler {
                 let (key, _) = hkcu
                     .create_subkey(r"Software\Microsoft\Windows\CurrentVersion\AdvertisingInfo")
                     .map_err(PlatformError::Io)?;
-                let val: u32 = if enable { 0 } else { 1 };
+                let val: u32 = if enable.is_enabled() { 0 } else { 1 };
                 key.set_value("Enabled", &val).map_err(PlatformError::Io)?;
             }
             "disable_activity_upload" | "disableActivityUpload" => {
                 let (key, _) = hkcu
                     .create_subkey(r"Software\Microsoft\Windows\CurrentVersion\Privacy")
                     .map_err(PlatformError::Io)?;
-                let val: u32 = if enable { 0 } else { 1 };
+                let val: u32 = if enable.is_enabled() { 0 } else { 1 };
                 key.set_value("UploadUserActivities", &val)
                     .map_err(PlatformError::Io)?;
                 key.set_value("PublishUserActivities", &val)
                     .map_err(PlatformError::Io)?;
             }
             "enable_long_paths" | "enableLongPaths" => {
-                let val = if enable { "1" } else { "0" };
-                let _ = hidden_cmd("reg")
-                    .args([
-                        "add",
-                        r"HKLM\SYSTEM\CurrentControlSet\Control\FileSystem",
-                        "/v",
-                        "LongPathsEnabled",
-                        "/t",
-                        "REG_DWORD",
-                        "/d",
-                        val,
-                        "/f",
-                    ])
-                    .status();
+                let val = if enable.is_enabled() { "1" } else { "0" };
+                set_hklm_filesystem_dword("LongPathsEnabled", val)?;
             }
             "reduce_menu_delay" | "reduceMenuDelay" => {
                 let (key, _) = hkcu
                     .create_subkey(r"Control Panel\Desktop")
                     .map_err(PlatformError::Io)?;
-                let val = if enable { "0" } else { "400" };
+                let val = if enable.is_enabled() { "0" } else { "400" };
                 key.set_value("MenuShowDelay", &val)
                     .map_err(PlatformError::Io)?;
                 broadcast_explorer_change("ControlPanelDisplay");
@@ -468,14 +490,14 @@ impl PlatformOptimization for WindowsOptimizationHandler {
                 let (key1, _) = hkcu
                     .create_subkey(r"System\GameConfigStore")
                     .map_err(PlatformError::Io)?;
-                let dvr_val: u32 = if enable { 0 } else { 1 };
+                let dvr_val: u32 = if enable.is_enabled() { 0 } else { 1 };
                 key1.set_value("GameDVR_Enabled", &dvr_val)
                     .map_err(PlatformError::Io)?;
 
                 let (key2, _) = hkcu
                     .create_subkey(r"Software\Microsoft\Windows\CurrentVersion\GameDVR")
                     .map_err(PlatformError::Io)?;
-                let cap_val: u32 = if enable { 0 } else { 1 };
+                let cap_val: u32 = if enable.is_enabled() { 0 } else { 1 };
                 key2.set_value("AppCaptureEnabled", &cap_val)
                     .map_err(PlatformError::Io)?;
             }
@@ -483,26 +505,14 @@ impl PlatformOptimization for WindowsOptimizationHandler {
                 let (key, _) = hkcu
                     .create_subkey(r"Software\Policies\Microsoft\Windows\WindowsCopilot")
                     .map_err(PlatformError::Io)?;
-                let val: u32 = if enable { 1 } else { 0 };
+                let val: u32 = if enable.is_enabled() { 1 } else { 0 };
                 key.set_value("TurnOffWindowsCopilot", &val)
                     .map_err(PlatformError::Io)?;
                 broadcast_explorer_change("Policy");
             }
             "disable_ntfs_last_access" | "disableNtfsLastAccess" => {
-                let val = if enable { "1" } else { "0" };
-                let _ = hidden_cmd("reg")
-                    .args([
-                        "add",
-                        r"HKLM\SYSTEM\CurrentControlSet\Control\FileSystem",
-                        "/v",
-                        "NtfsDisableLastAccessUpdate",
-                        "/t",
-                        "REG_DWORD",
-                        "/d",
-                        val,
-                        "/f",
-                    ])
-                    .status();
+                let val = if enable.is_enabled() { "1" } else { "0" };
+                set_hklm_filesystem_dword("NtfsDisableLastAccessUpdate", val)?;
             }
             unknown => {
                 return Err(PlatformError::OperationFailed(format!(
@@ -515,6 +525,7 @@ impl PlatformOptimization for WindowsOptimizationHandler {
     }
 
     fn trim_process_working_set(&self) -> Result<(), PlatformError> {
+        // SAFETY: The current process pseudo-handle remains valid during the working set trim.
         unsafe {
             let handle = windows_sys::Win32::System::Threading::GetCurrentProcess();
             windows_sys::Win32::System::ProcessStatus::EmptyWorkingSet(handle);

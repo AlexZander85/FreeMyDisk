@@ -11,6 +11,7 @@ pub fn volume_info(
 ) -> Result<StorageVolumeInfo, PlatformError> {
     let c_path = CString::new(mount_point)
         .map_err(|e| PlatformError::Unsupported(format!("Invalid mount point: {e}")))?;
+    // SAFETY: The C statvfs output record accepts zero initialization and is read only after success.
     let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
     // SAFETY: `c_path` is a valid NUL-terminated string and `stat` is a valid
     // out-pointer for the duration of the call.

@@ -3,6 +3,7 @@ import ReactDOM from "react-dom/client";
 import App from "./App";
 import { GlobalErrorBoundary } from "./components/shared/GlobalErrorBoundary";
 import { invoke } from "@tauri-apps/api/core";
+import { localeReady } from "./i18n";
 import "./index.css";
 
 // Global uncaught exception and promise rejection listeners
@@ -21,11 +22,13 @@ window.addEventListener("unhandledrejection", (event) => {
   }).catch(() => {});
 });
 
-ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
-  <React.StrictMode>
-    <GlobalErrorBoundary>
-      <App />
-    </GlobalErrorBoundary>
-  </React.StrictMode>,
-);
+void localeReady.then(() => {
+  ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
+    <React.StrictMode>
+      <GlobalErrorBoundary>
+        <App />
+      </GlobalErrorBoundary>
+    </React.StrictMode>,
+  );
+});
 

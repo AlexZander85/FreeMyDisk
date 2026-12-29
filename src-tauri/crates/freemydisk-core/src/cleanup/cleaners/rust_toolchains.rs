@@ -1,5 +1,5 @@
 use crate::shared::errors::CoreError;
-use freemydisk_platform::traits::PlatformFilesystem;
+use freemydisk_platform::traits::{PlatformApplications, PlatformFilesystem};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -101,11 +101,11 @@ impl RustToolchainCleaner {
     }
 
     /// Safely cleans / uninstalls a toolchain.
-    /// Invariant: Refuses to delete the active default toolchain unless `force_active` is explicitly set.
+    /// The IPC force flag cannot bypass active-toolchain or live-build protection.
     pub fn clean_toolchain(
         name_or_path: &str,
-        force_active: bool,
-        platform: &dyn PlatformFilesystem,
+        _force_active: bool,
+        _platform: &dyn PlatformFilesystem,
     ) -> Result<u64, CoreError> {
         let rustup_home = Self::get_rustup_home();
         let toolchains_dir = rustup_home.join("toolchains");
@@ -118,6 +118,7 @@ impl RustToolchainCleaner {
             .unwrap_or_default()
             .to_string();
         let valid_name = !toolchain_name.is_empty()
+            && !toolchain_name.starts_with('-')
             && toolchain_name != "."
             && toolchain_name != ".."
             && !toolchain_name.contains(['/', '\\', ':']);
@@ -145,44 +146,52 @@ impl RustToolchainCleaner {
             return Ok(0);
         }
 
-        // Verify active status
-        let (active_toolchain, _) = Self::detect_active_toolchain(&rustup_home);
-        if let Some(active) = active_toolchain {
-            if (active == toolchain_name || toolchain_name.starts_with(&active)) && !force_active {
-                return Err(CoreError::Validation(format!(
-                    "Toolchain '{}' is the active default. Uninstallation blocked to protect build environment.",
-                    toolchain_name
-                )));
-            }
+        if dir_path
+            .ancestors()
+            .any(freemydisk_platform::is_link_or_reparse_point)
+        {
+            return Err(CoreError::ReparsePointViolation(dir_path));
+        }
+        let (active_toolchain, installed) = Self::detect_active_toolchain(&rustup_home);
+        if !installed
+            || crate::storage::profile_audit::tools::configured_rust(&rustup_home, &toolchain_name)
+                .is_some()
+            || std::env::var("RUSTUP_TOOLCHAIN").is_ok_and(|name| toolchain_name.starts_with(&name))
+            || active_toolchain
+                .as_deref()
+                .is_none_or(|active| toolchain_name.starts_with(active))
+        {
+            return Err(CoreError::Validation(
+                "Active or unverifiable toolchain. Check rustup before uninstalling.".into(),
+            ));
         }
 
         let size_freed = Self::calculate_dir_size(&dir_path);
 
-        // First attempt clean uninstall via `rustup toolchain uninstall <name>`
-        let mut uninstalled_via_cli = false;
-        if let Ok(mut child) = crate::shared::process::hidden_command("rustup")
+        let running = freemydisk_platform::get_platform().list_running_processes()?;
+        if running.iter().any(|proc| {
+            matches!(
+                proc.name.to_ascii_lowercase().trim_end_matches(".exe"),
+                "cargo" | "rustc" | "rustdoc" | "rustup" | "rust-analyzer" | "clippy-driver"
+            ) || proc
+                .exe_path
+                .as_ref()
+                .is_some_and(|exe| Path::new(exe).starts_with(&dir_path))
+        }) {
+            return Err(CoreError::Validation(
+                "Rust tools are running. Finish active builds first.".into(),
+            ));
+        }
+        // Only rustup may uninstall its own toolchains.
+        let status = crate::shared::process::hidden_command("rustup")
             .args(["toolchain", "uninstall", &toolchain_name])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
-            .spawn()
-        {
-            if let Ok(status) = child.wait() {
-                if status.success() {
-                    uninstalled_via_cli = true;
-                }
-            }
-        }
-
-        // If directory still exists or rustup is not in PATH, use PlatformFilesystem trash (Trash-First)
-        if dir_path.exists() {
-            platform
-                .trash_path(&dir_path)
-                .map_err(CoreError::Platform)?;
-        } else if !uninstalled_via_cli {
-            return Err(CoreError::NotFound(format!(
-                "Toolchain directory disappeared unexpectedly: {}",
-                dir_path.display()
-            )));
+            .status()?;
+        if !status.success() || dir_path.try_exists()? {
+            return Err(CoreError::Validation(
+                "rustup did not remove the toolchain. No fallback deletion was attempted.".into(),
+            ));
         }
 
         Ok(size_freed)
@@ -211,9 +220,14 @@ impl RustToolchainCleaner {
                 let text = String::from_utf8_lossy(&output.stdout);
                 for line in text.lines() {
                     let trimmed = line.trim();
-                    if trimmed.ends_with("(default)") {
-                        let name = trimmed.trim_end_matches("(default)").trim().to_string();
-                        return (Some(name), true);
+                    if let Some((name, flags)) = trimmed.split_once(" (") {
+                        if flags
+                            .trim_end_matches(')')
+                            .split(',')
+                            .any(|flag| flag.trim() == "default")
+                        {
+                            return (Some(name.to_owned()), true);
+                        }
                     }
                 }
                 return (None, true);

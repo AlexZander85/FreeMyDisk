@@ -116,6 +116,9 @@ describe("AiAndToolchainsView", () => {
 
     // Active toolchain badge
     expect(screen.getByText(/Active Default/)).toBeDefined();
+    const uninstall = screen.getAllByRole("button", { name: "Uninstall" });
+    expect(uninstall[0]).toBeDisabled();
+    expect(uninstall[1]).toBeEnabled();
   });
 
   it("switches to Conda Cache tab and can trigger cleanup confirmation", async () => {

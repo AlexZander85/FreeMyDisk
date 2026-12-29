@@ -66,4 +66,6 @@ fn test_candidate_store_memory_to_disk_spill_transition() {
     for entry in &filtered {
         assert!(entry.size_bytes >= 10_000);
     }
+    drop(store);
+    assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
 }

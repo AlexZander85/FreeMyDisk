@@ -27,6 +27,10 @@ import {
   WeatherMoon20Regular,
 } from "@fluentui/react-icons";
 import { VirtualizationView } from "@/components/optimization/VirtualizationView";
+import { CacheRelocationView } from "@/components/optimization/CacheRelocationView";
+import { ResponsivenessView } from "@/components/optimization/ResponsivenessView";
+import { DevRuntimeView } from "@/components/optimization/DevRuntimeView";
+import { SystemTweaksView } from "@/components/optimization/SystemTweaksView";
 
 export interface ExplorerSettings {
   show_file_extensions: boolean;
@@ -66,7 +70,7 @@ interface ExplorerTweakItem {
 }
 
 export const OptimizationPage: React.FC = () => {
-  const { t } = useI18nStore();
+  const { t, locale } = useI18nStore();
   const [overview, setOverview] = useState<SystemOptimizationOverview | null>(null);
   const [loading, setLoading] = useState(false);
   const [togglingHiber, setTogglingHiber] = useState(false);
@@ -77,7 +81,9 @@ export const OptimizationPage: React.FC = () => {
     text: string;
   } | null>(null);
   const [togglingExplorer, setTogglingExplorer] = useState<string | null>(null);
-  const [activeTab, setActiveTab] = useState<"system" | "virtualization">("system");
+  const [activeTab, setActiveTab] = useState<
+    "system" | "tweaks" | "responsiveness" | "runtime" | "virtualization" | "caches"
+  >("system");
   const [virtRefreshToken, setVirtRefreshToken] = useState(0);
 
   const formatBytes = (bytes: number): string => {
@@ -356,10 +362,23 @@ export const OptimizationPage: React.FC = () => {
         }
       />
 
-      <FilterTabs<"system" | "virtualization">
+      <FilterTabs<"system" | "tweaks" | "responsiveness" | "runtime" | "virtualization" | "caches">
         items={[
           { id: "system", label: t.virtualization.tabSystem },
+          {
+            id: "tweaks",
+            label: locale === "ru" ? "Твики Windows и меню (48)" : "Windows Tweaks & Menu (48)",
+          },
+          {
+            id: "responsiveness",
+            label: locale === "ru" ? "Отзывчивость и RAM" : "Responsiveness & RAM",
+          },
+          {
+            id: "runtime",
+            label: locale === "ru" ? "Службы, сироты и порты" : "Services, Orphans & Ports",
+          },
           { id: "virtualization", label: t.virtualization.tabVirtualization },
+          { id: "caches", label: locale === "ru" ? "Перенос кэшей (Junction)" : "Cache Relocation (Junction)" },
         ]}
         value={activeTab}
         onChange={setActiveTab}
@@ -552,8 +571,16 @@ export const OptimizationPage: React.FC = () => {
             </div>
           </Card>
         </>
-      ) : (
+      ) : activeTab === "tweaks" ? (
+        <SystemTweaksView refreshToken={virtRefreshToken} />
+      ) : activeTab === "responsiveness" ? (
+        <ResponsivenessView refreshToken={virtRefreshToken} />
+      ) : activeTab === "runtime" ? (
+        <DevRuntimeView refreshToken={virtRefreshToken} />
+      ) : activeTab === "virtualization" ? (
         <VirtualizationView refreshToken={virtRefreshToken} />
+      ) : (
+        <CacheRelocationView refreshToken={virtRefreshToken} />
       )}
     </Page>
   );

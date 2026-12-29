@@ -15,6 +15,7 @@ conditions = [
 ]
 
 [targets]
+min_age_hours = 336
 paths = [
     { path = "${user_profile}/.claude/logs/*", matcher = "glob" },
     { path = "${user_profile}/.claude/cache/*", matcher = "glob" }

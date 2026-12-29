@@ -441,7 +441,7 @@ export const AiAndToolchainsView: React.FC = () => {
                     <WinUIButton
                       variant="standard"
                       size="sm"
-                      disabled={isDeleting}
+                      disabled={isDeleting || tc.is_active || !rustData.active_toolchain || !rustData.rustup_installed}
                       onClick={() =>
                         setConfirmTarget({
                           type: "rust",

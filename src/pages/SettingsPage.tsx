@@ -302,12 +302,12 @@ export const SettingsPage: React.FC = () => {
           <div className="px-4 py-4 flex items-center gap-4">
             <img
               src="/logo.png"
-              alt="FreeMyDisk"
+              alt="DiskSpace"
               className="w-12 h-12 object-contain rounded-lg p-1 bg-[var(--fill-subtle)] border border-[var(--border-card)] shrink-0"
             />
             <div className="min-w-0 flex-1">
               <div className="flex items-center gap-2">
-                <span className="text-sm font-semibold text-[var(--text-primary)]">FreeMyDisk</span>
+                <span className="text-sm font-semibold text-[var(--text-primary)]">DiskSpace</span>
                 <Badge tone="accent" className="font-ibm-mono">v{APP_VERSION}</Badge>
               </div>
               <div className="text-xs text-[var(--text-secondary)] mt-0.5">{t.settings.aboutDesc}</div>

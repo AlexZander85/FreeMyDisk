@@ -110,6 +110,24 @@ fn test_rule_approved_system_caches_are_disposable_but_their_folders_are_not() {
 
     let win = PathBuf::from(std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into()));
     let download = win.join(r"SoftwareDistribution\Download");
+    for folder in [
+        "Windows.old",
+        "Windows.old.001",
+        "$Windows.~BT",
+        "$Windows.~WS",
+        "$WinREAgent",
+        "WindowsImageBackup",
+        "Recovery",
+    ] {
+        let child = PathBuf::from(r"G:\").join(folder).join("data");
+        assert!(
+            ProtectedPathRegistry::is_protected_lexical(&child),
+            "{child:?}"
+        );
+    }
+    assert!(ProtectedPathRegistry::is_protected_lexical(
+        &win.join(r"Installer\$PatchCache$\baseline\data")
+    ));
 
     assert!(!ProtectedPathRegistry::is_protected(
         &download.join("a1b2c3")

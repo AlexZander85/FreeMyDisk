@@ -1,5 +1,20 @@
 @import "tailwindcss";
 
+.cleanup-tabs {
+  container-type: inline-size;
+  container-name: cleanup-tabs;
+}
+.cleanup-tabs .cleanup-tab-short { display: none; }
+.cleanup-tabs > button { padding-inline: 8px; gap: 5px; }
+@container cleanup-tabs (max-width: 979px) {
+  .cleanup-tabs .cleanup-tab-full { display: none; }
+  .cleanup-tabs .cleanup-tab-short { display: inline; }
+}
+@container cleanup-tabs (max-width: 719px) {
+  .cleanup-tabs > button { padding-inline: 5px; }
+  .cleanup-tabs > button > svg { display: none; }
+}
+
 @theme {
   --font-sans: "Segoe UI Variable Text", "Segoe UI", -apple-system, BlinkMacSystemFont, Roboto, sans-serif;
   /* Numbers use the UI font with fixed-width digits; a code font is kept only for paths and hashes. */

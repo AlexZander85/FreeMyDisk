@@ -18,7 +18,7 @@ impl HashCache {
     /// Opens or creates the SQLite-backed hash persistence store.
     pub fn open(db_path: &Path) -> Result<Self, CoreError> {
         if let Some(parent) = db_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+            std::fs::create_dir_all(parent)?;
         }
 
         let conn = Connection::open(db_path)?;

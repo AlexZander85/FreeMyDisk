@@ -904,7 +904,7 @@ export const en: TranslationSchema = {
   },
   "projectArtifacts": {
     "title": "Development Project Artifacts",
-    "subtitle": "Scan projects across your drives to detect safe-to-clean build artifacts, dependencies, and caches (node_modules, target, venv, .gradle, etc.). Rebuildable anytime.",
+    "subtitle": "Find dependencies, caches and build outputs with Git checks. One folder can contain multiple project types.",
     "scanButton": "Scan Projects",
     "scanning": "Scanning Projects...",
     "cleanSelected": "Clean Selected",
@@ -915,7 +915,7 @@ export const en: TranslationSchema = {
     "reclaimableArtifacts": "Reclaimable Artifacts",
     "totalReclaimableSpace": "Total Reclaimable Space",
     "readyTitle": "Ready to Scan Projects",
-    "readyDesc": "Detects 37+ ecosystems across all drives. Prunes .git and system folders automatically.",
+    "readyDesc": "Choose a drive or enter a project folder. Lower the threshold to 1 KB to find small Nx, Ruff and pytest caches.",
     "startScan": "Scan Projects Now",
     "dormantBadge": "Dormant (>30d)",
     "activeBadge": "Active",

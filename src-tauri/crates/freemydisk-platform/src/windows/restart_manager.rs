@@ -16,6 +16,7 @@ impl RestartManagerHelper {
         let mut session_handle: u32 = 0;
         let mut session_key = [0u16; CCH_RM_SESSION_KEY as usize + 1];
 
+        // SAFETY: session_key includes the terminator slot and session_handle is a writable DWORD.
         let start_res = unsafe { RmStartSession(&mut session_handle, 0, session_key.as_mut_ptr()) };
 
         if start_res != 0 {
@@ -32,6 +33,7 @@ impl RestartManagerHelper {
             .collect();
         let file_paths = [wide_path.as_ptr()];
 
+        // SAFETY: file_paths contains one live terminated name and both empty resource lists are null.
         let reg_res = unsafe {
             RmRegisterResources(
                 session_handle,
@@ -45,6 +47,7 @@ impl RestartManagerHelper {
         };
 
         if reg_res != 0 {
+            // SAFETY: This early return releases the session created above exactly once.
             unsafe { RmEndSession(session_handle) };
             return Err(PlatformError::OperationFailed(format!(
                 "RmRegisterResources failed with error code: {}",
@@ -57,6 +60,7 @@ impl RestartManagerHelper {
         let mut reboot_reasons: u32 = 0;
 
         // First call to determine size
+        // SAFETY: The zero-count sizing query permits a null process list and uses distinct writable counters.
         let get_res = unsafe {
             RmGetList(
                 session_handle,
@@ -68,19 +72,25 @@ impl RestartManagerHelper {
         };
 
         if get_res != ERROR_MORE_DATA && get_res != 0 {
+            // SAFETY: This failed query ends the owned session before returning.
             unsafe { RmEndSession(session_handle) };
-            return Ok(Vec::new());
+            return Err(PlatformError::OperationFailed(format!(
+                "RmGetList size query failed with error code: {get_res}"
+            )));
         }
 
         if n_proc_info_needed == 0 {
+            // SAFETY: The empty list requires no further calls on this owned session.
             unsafe { RmEndSession(session_handle) };
             return Ok(Vec::new());
         }
 
         let mut proc_info: Vec<RM_PROCESS_INFO> =
+            // SAFETY: RM_PROCESS_INFO has only zero-valid C scalar and array fields.
             vec![unsafe { std::mem::zeroed() }; n_proc_info_needed as usize];
         n_proc_info = n_proc_info_needed;
 
+        // SAFETY: n_proc_info equals the writable record count and the vector cannot move during this call.
         let get_res = unsafe {
             RmGetList(
                 session_handle,
@@ -91,10 +101,13 @@ impl RestartManagerHelper {
             )
         };
 
+        // SAFETY: Both queries are complete and this path ends the session once.
         unsafe { RmEndSession(session_handle) };
 
         if get_res != 0 {
-            return Ok(Vec::new());
+            return Err(PlatformError::OperationFailed(format!(
+                "RmGetList failed with error code: {get_res}"
+            )));
         }
 
         let mut results = Vec::new();

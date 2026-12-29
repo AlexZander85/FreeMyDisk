@@ -151,7 +151,7 @@ impl ElevatedClient {
             cmd.args(["-NoProfile", "-NonInteractive", "-Command", &ps_args]);
 
             let status = cmd.status();
-            let bytes = pipe.finish();
+            let response = pipe.try_finish();
             if !status?.success() {
                 return Err(CoreError::Platform(
                     freemydisk_platform::traits::PlatformError::ElevationRequired(
@@ -159,6 +159,7 @@ impl ElevatedClient {
                     ),
                 ));
             }
+            let bytes = response?;
             if bytes.is_empty() {
                 return Err(CoreError::Platform(
                     freemydisk_platform::traits::PlatformError::OperationFailed(

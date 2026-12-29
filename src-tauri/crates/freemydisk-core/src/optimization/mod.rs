@@ -1,3 +1,31 @@
+pub mod cache_relocator;
+pub mod dev_runtime;
+pub mod explorer_menu;
+pub mod responsiveness;
+pub mod system_tweaks;
+pub use cache_relocator::{
+    relocate_cache_to_drive, scan_relocatable_caches, CacheRelocationOverview, RelocatableCache,
+    RelocateResult, TargetDriveOption,
+};
+pub use dev_runtime::{
+    act_windows_service, list_dev_orphans, list_tcp_dev_ports, list_windows_services,
+    terminate_dev_pids, DevOrphanProcess, PortState, TcpPortEntry, TerminateResult,
+    WindowsServiceItem,
+};
+pub use explorer_menu::{
+    get_explorer_menu_status, parse_analyze_arg, set_explorer_menu_enabled, ExplorerMenuStatus,
+};
+pub use responsiveness::{
+    apply_responsiveness_tweak, get_responsiveness_overview, read_memory_pressure,
+    reclaim_wsl_page_cache, release_ram_working_sets, undo_responsiveness_entry,
+    MemoryPressureSnapshot, PressureLevel, RamReleaseResult, ResponsivenessItem,
+    ResponsivenessOverview, TopMemoryApp, TuneActionResult, TuneJournalEntry,
+};
+pub use system_tweaks::{
+    get_system_tweaks_overview, set_system_tweak, undo_all_system_tweaks, SystemTweakActionResult,
+    SystemTweakItem, SystemTweaksOverview, TweakCategory,
+};
+
 use freemydisk_platform::{get_platform, PlatformOptimization};
 use serde::{Deserialize, Serialize};
 
@@ -72,13 +100,16 @@ impl OptimizationService {
         })
     }
 
-    pub fn set_hibernation(&self, enable: bool) -> Result<(), String> {
+    pub fn set_hibernation(&self, enable: freemydisk_platform::SettingState) -> Result<(), String> {
         self.platform
             .set_hibernation_state(enable)
             .map_err(|e| e.to_string())
     }
 
-    pub fn set_storage_sense(&self, enable: bool) -> Result<(), String> {
+    pub fn set_storage_sense(
+        &self,
+        enable: freemydisk_platform::SettingState,
+    ) -> Result<(), String> {
         self.platform
             .set_storage_sense_state(enable)
             .map_err(|e| e.to_string())
@@ -90,7 +121,11 @@ impl OptimizationService {
             .map_err(|e| e.to_string())
     }
 
-    pub fn set_explorer_setting(&self, setting_key: &str, enable: bool) -> Result<(), String> {
+    pub fn set_explorer_setting(
+        &self,
+        setting_key: &str,
+        enable: freemydisk_platform::SettingState,
+    ) -> Result<(), String> {
         self.platform
             .set_explorer_setting(setting_key, enable)
             .map_err(|e| e.to_string())

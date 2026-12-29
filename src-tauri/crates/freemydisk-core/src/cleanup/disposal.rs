@@ -107,11 +107,12 @@ impl DisposalEngine {
             }
 
             let path = &item.original_path;
+            let result_path = path.clone();
             'item: {
                 if !path.exists() {
                     skipped_items += 1;
                     results.push(DisposalItemResult {
-                        path: path.clone(),
+                        path: result_path,
                         success: true,
                         bytes_freed: 0,
                         route_used: "missing".to_string(),
@@ -123,7 +124,7 @@ impl DisposalEngine {
                 if let Err(e) = ProtectedPathRegistry::assert_safe_for_disposal(path) {
                     log::error!("Safety violation refused for {}: {}", path.display(), e);
                     results.push(DisposalItemResult {
-                        path: path.clone(),
+                        path: result_path,
                         success: false,
                         bytes_freed: 0,
                         route_used: "rejected".to_string(),
@@ -159,7 +160,7 @@ impl DisposalEngine {
                             e
                         );
                         results.push(DisposalItemResult {
-                            path: path.clone(),
+                            path: result_path,
                             success: false,
                             bytes_freed: 0,
                             route_used: planned_action.to_string(),
@@ -179,7 +180,7 @@ impl DisposalEngine {
                     );
                     let _ = journal.mark_failed(journal_id, &e.to_string());
                     results.push(DisposalItemResult {
-                        path: path.clone(),
+                        path: result_path,
                         success: false,
                         bytes_freed: 0,
                         route_used: planned_action.to_string(),
@@ -209,7 +210,7 @@ impl DisposalEngine {
                         failed_items += 1;
                     }
                     results.push(DisposalItemResult {
-                        path: path.clone(),
+                        path: result_path,
                         success: err.is_none(),
                         bytes_freed: freed,
                         route_used: "permanent".to_string(),
@@ -220,7 +221,7 @@ impl DisposalEngine {
                         Ok(()) => {
                             let _ = journal.mark_completed(journal_id);
                             results.push(DisposalItemResult {
-                                path: path.clone(),
+                                path: result_path,
                                 success: true,
                                 bytes_freed: item.size_bytes,
                                 route_used: "trash".to_string(),
@@ -240,7 +241,7 @@ impl DisposalEngine {
                             let reason = trash_failure_reason(path);
                             let _ = journal.mark_failed(journal_id, reason);
                             results.push(DisposalItemResult {
-                                path: path.clone(),
+                                path: result_path,
                                 success: false,
                                 bytes_freed: 0,
                                 route_used: "trash".to_string(),
@@ -324,7 +325,7 @@ impl DisposalEngine {
 /// Splits folder items that contain entries matching `protect_subpaths` into their
 /// unprotected children, so protected entries stay on disk. Items that are
 /// protected themselves are dropped.
-fn expand_protected_dirs(items: &[CleanupPlanItem]) -> Vec<CleanupPlanItem> {
+fn expand_protected_dirs(items: &[CleanupPlanItem]) -> Vec<std::borrow::Cow<'_, CleanupPlanItem>> {
     let mut out = Vec::with_capacity(items.len());
     for item in items {
         push_unprotected(item, &item.original_path, &mut out);
@@ -332,7 +333,11 @@ fn expand_protected_dirs(items: &[CleanupPlanItem]) -> Vec<CleanupPlanItem> {
     out
 }
 
-fn push_unprotected(template: &CleanupPlanItem, path: &Path, out: &mut Vec<CleanupPlanItem>) {
+fn push_unprotected<'a>(
+    template: &'a CleanupPlanItem,
+    path: &Path,
+    out: &mut Vec<std::borrow::Cow<'a, CleanupPlanItem>>,
+) {
     if is_subpath_protected(path, &template.protect_subpaths) {
         log::info!("Keeping protected path: {}", path.display());
         return;
@@ -343,15 +348,15 @@ fn push_unprotected(template: &CleanupPlanItem, path: &Path, out: &mut Vec<Clean
         && contains_protected_subpath(path, &template.protect_subpaths);
     if !splittable {
         if path == template.original_path {
-            out.push(template.clone());
+            out.push(std::borrow::Cow::Borrowed(template));
         } else {
-            out.push(CleanupPlanItem {
+            out.push(std::borrow::Cow::Owned(CleanupPlanItem {
                 original_path: path.to_path_buf(),
                 canonical_path: crate::shared::paths::normalize_path(path),
                 size_bytes: measure_size(path),
                 is_dir: path.is_dir(),
                 ..template.clone()
-            });
+            }));
         }
         return;
     }
@@ -453,8 +458,10 @@ fn strip_readonly_attribute(path: &Path) {
             .chain(std::iter::once(0))
             .collect();
         let attrs =
+            // SAFETY: wide is a NUL-terminated extended path that lives through the attribute query.
             unsafe { windows_sys::Win32::Storage::FileSystem::GetFileAttributesW(wide.as_ptr()) };
         if attrs != u32::MAX && (attrs & 0x00000001 != 0) {
+            // SAFETY: The same terminated buffer remains live and only the read-only bit is cleared.
             unsafe {
                 windows_sys::Win32::Storage::FileSystem::SetFileAttributesW(
                     wide.as_ptr(),

@@ -82,7 +82,6 @@ impl LargeFilesScanner {
         let exclusions = ScanExclusions::new();
         let progress = DiscoveryProgress::default();
         let found = Mutex::new(Vec::new());
-        let roots: Vec<PathBuf> = roots.iter().filter(|r| r.exists()).cloned().collect();
 
         // All drives and folders are listed in parallel. Folders such as Windows,
         // Program Files, System Volume Information and $Recycle.Bin are not entered,
@@ -91,7 +90,7 @@ impl LargeFilesScanner {
         let result = run_with_ticks(
             || {
                 discover_files(
-                    &roots,
+                    roots,
                     min_size_bytes,
                     &exclusions,
                     cancel,
@@ -114,6 +113,9 @@ impl LargeFilesScanner {
             },
         );
         result?;
+        if cancel.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
 
         let mut files: Vec<LargeFileEntry> = found
             .into_inner()

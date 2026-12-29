@@ -3,7 +3,7 @@ id = "windows_dev_rustup_tmp"
 name = "Rustup Temporary Downloads"
 category = "development"
 risk = "safe"
-default_selected = true
+default_selected = false
 verified_rebuildable = true
 verified_at = "2026-10-06"
 author = "FreeMyDisk Team"
@@ -16,6 +16,7 @@ conditions = [
 ]
 
 [targets]
+min_age_hours = 336
 paths = [
     { path = "${user_profile}/.rustup/tmp/*", matcher = "glob" },
     { path = "${user_profile}/.rustup/downloads/*", matcher = "glob" }

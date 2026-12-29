@@ -139,14 +139,16 @@ fn test_rust_toolchain_active_protection() {
     std::env::set_var("RUSTUP_HOME", dir.path());
     let mock_fs = MockFilesystem::new();
 
-    // Cleaning the inactive old toolchain should succeed
-    let freed =
-        RustToolchainCleaner::clean_toolchain(old_dir.to_str().unwrap(), false, &mock_fs).unwrap();
-    assert!(freed > 0);
-    // Removed either by `rustup toolchain uninstall` (when rustup is installed) or
-    // through the Recycle Bin fallback.
-    let trashed = mock_fs.trashed.lock().unwrap().len();
-    assert!(trashed == 1 || !old_dir.exists());
+    // Without a verified default, not even an explicit force flag permits a fallback deletion.
+    assert!(
+        RustToolchainCleaner::clean_toolchain(old_dir.to_str().unwrap(), false, &mock_fs).is_err()
+    );
+    assert!(
+        RustToolchainCleaner::clean_toolchain(active_dir.to_str().unwrap(), true, &mock_fs)
+            .is_err()
+    );
+    assert!(mock_fs.trashed.lock().unwrap().is_empty());
+    assert!(old_dir.exists());
     assert!(active_dir.exists(), "The active toolchain must be kept");
 
     // Paths outside RUSTUP_HOME/toolchains and traversal names are rejected.

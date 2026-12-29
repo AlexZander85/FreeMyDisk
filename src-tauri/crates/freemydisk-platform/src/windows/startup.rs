@@ -82,9 +82,9 @@ pub fn approved_value_enabled(bytes: &[u8]) -> bool {
 
 /// The 12-byte `StartupApproved` value Windows writes: a state byte, three zero
 /// bytes and, for a disabled item, the time it was disabled as a FILETIME.
-pub fn approved_value(enabled: bool, filetime: u64) -> Vec<u8> {
+pub fn approved_value(enabled: crate::traits::SettingState, filetime: u64) -> Vec<u8> {
     let mut bytes = vec![0u8; 12];
-    if enabled {
+    if enabled.is_enabled() {
         bytes[0] = 0x02;
     } else {
         bytes[0] = 0x03;
@@ -134,7 +134,7 @@ fn set_approved(
     root: &RegKey,
     approved_path: &str,
     name: &str,
-    enable: bool,
+    enable: crate::traits::SettingState,
 ) -> std::io::Result<()> {
     let (key, _) = root.create_subkey(approved_path)?;
     key.set_raw_value(
@@ -247,7 +247,11 @@ impl PlatformStartup for WindowsStartupHandler {
         Ok(entries)
     }
 
-    fn set_startup_entry_state(&self, entry_id: &str, enable: bool) -> Result<(), PlatformError> {
+    fn set_startup_entry_state(
+        &self,
+        entry_id: &str,
+        enable: crate::traits::SettingState,
+    ) -> Result<(), PlatformError> {
         let hkcu = RegKey::predef(HKEY_CURRENT_USER);
 
         if let Some(name) = entry_id.strip_prefix("hkcu:run:") {
@@ -266,7 +270,7 @@ impl PlatformStartup for WindowsStartupHandler {
             set_approved(&hklm, APPROVED_RUN_KEY, name, enable)
                 .map_err(|e| hklm_write_error("Failed to update startup state", e))
         } else if let Some(old_id) = entry_id.strip_prefix(LEGACY_PREFIX) {
-            if !enable {
+            if !enable.is_enabled() {
                 return Ok(()); // already disabled
             }
             restore_legacy_entry(&hkcu, old_id)
@@ -277,7 +281,7 @@ impl PlatformStartup for WindowsStartupHandler {
             let old_path = resolve_startup_shortcut(&user_startup, fname)?;
             if let Some(active) = fname.strip_suffix(".disabled") {
                 // Renamed by FreeMyDisk 1.0: rename it back and rely on the approval flag.
-                if enable {
+                if enable.is_enabled() {
                     std::fs::rename(&old_path, user_startup.join(active))
                         .map_err(PlatformError::Io)?;
                     remove_approved(&hkcu, APPROVED_FOLDER_KEY, active);
@@ -391,10 +395,16 @@ mod tests {
 
     #[test]
     fn approval_values_round_trip() {
-        assert!(approved_value_enabled(&approved_value(true, 0)));
-        assert!(!approved_value_enabled(&approved_value(false, 123)));
-        assert_eq!(approved_value(false, 1)[4], 1);
-        assert_eq!(approved_value(true, 99).len(), 12);
+        assert!(approved_value_enabled(&approved_value(
+            crate::SettingState::ENABLED,
+            0
+        )));
+        assert!(!approved_value_enabled(&approved_value(
+            crate::SettingState::DISABLED,
+            123
+        )));
+        assert_eq!(approved_value(crate::SettingState::DISABLED, 1)[4], 1);
+        assert_eq!(approved_value(crate::SettingState::ENABLED, 99).len(), 12);
     }
 
     #[test]

@@ -79,15 +79,35 @@ impl FilesystemLeftoverScanner {
 
     /// Recursively calculates directory size and item count without traversing symlink loops
     pub fn calculate_dir_metrics(path: &Path) -> (u64, u64) {
+        Self::measure_with_progress(path, &mut |_| true).unwrap_or_default()
+    }
+
+    fn measure_with_progress(
+        path: &Path,
+        visit: &mut impl FnMut(&Path) -> bool,
+    ) -> Option<(u64, u64)> {
+        if path
+            .ancestors()
+            .any(freemydisk_platform::is_link_or_reparse_point)
+        {
+            return Some((0, 0));
+        }
         let mut size = 0u64;
         let mut count = 0u64;
 
         for entry in WalkDir::new(path)
             .min_depth(1)
             .follow_links(false)
+            .follow_root_links(false)
             .into_iter()
+            .filter_entry(|e| {
+                !e.file_type().is_dir() || !freemydisk_platform::is_link_or_reparse_point(e.path())
+            })
             .filter_map(|e| e.ok())
         {
+            if !visit(entry.path()) {
+                return None;
+            }
             count += 1;
             if let Ok(meta) = entry.metadata() {
                 if meta.is_file() {
@@ -96,11 +116,18 @@ impl FilesystemLeftoverScanner {
             }
         }
 
-        (size, count)
+        Some((size, count))
     }
 
     /// Scans standard directories for orphaned application data not matching any active installed app
     pub fn scan_all(installed_names: &HashSet<String>) -> Vec<LeftoverCandidate> {
+        Self::scan_with_progress(installed_names, &mut |_| true)
+    }
+
+    pub(crate) fn scan_with_progress(
+        installed_names: &HashSet<String>,
+        visit: &mut impl FnMut(&Path) -> bool,
+    ) -> Vec<LeftoverCandidate> {
         let whitelist = Self::get_system_whitelist();
         // ProgramData holds shared machine state (package caches, SSH host keys, MSI
         // sources) that cannot be tied to an app by folder name, so it is skipped here.
@@ -111,7 +138,11 @@ impl FilesystemLeftoverScanner {
         let mut results = Vec::new();
 
         for (root, category_desc) in roots {
-            if !root.exists() {
+            if !root.exists()
+                || root
+                    .ancestors()
+                    .any(freemydisk_platform::is_link_or_reparse_point)
+            {
                 continue;
             }
 
@@ -122,7 +153,10 @@ impl FilesystemLeftoverScanner {
 
             for entry in entries.flatten() {
                 let path = entry.path();
-                if !path.is_dir() {
+                if !visit(&path) {
+                    return Vec::new();
+                }
+                if freemydisk_platform::is_link_or_reparse_point(&path) || !path.is_dir() {
                     continue;
                 }
 
@@ -153,7 +187,10 @@ impl FilesystemLeftoverScanner {
                 });
 
                 if !matches_installed {
-                    let (size_bytes, item_count) = Self::calculate_dir_metrics(&path);
+                    let Some((size_bytes, item_count)) = Self::measure_with_progress(&path, visit)
+                    else {
+                        return Vec::new();
+                    };
                     // Filter out trivial 0-byte directories; keep directories >= 512 KB
                     if size_bytes >= 512 * 1024 {
                         results.push(LeftoverCandidate {
@@ -172,8 +209,171 @@ impl FilesystemLeftoverScanner {
             }
         }
 
+        // Also scan orphaned versioned IDE directories (JetBrains, VS Code/Cursor/Windsurf)
+        let local_root = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+        let roaming_root = std::env::var_os("APPDATA").map(PathBuf::from);
+        results.extend(Self::ide_with_progress(
+            installed_names,
+            local_root.as_deref(),
+            roaming_root.as_deref(),
+            visit,
+        ));
+
         // Sort descending by size
         results.sort_by_key(|r| std::cmp::Reverse(r.size_bytes));
+        results
+    }
+
+    /// Detects orphaned versioned IDE folders (e.g. old JetBrains IDE caches/configs left
+    /// behind after upgrades or uninstalls, plus orphaned VS Code / Cursor / Windsurf data).
+    pub fn scan_ide_orphans_in(
+        installed_names: &HashSet<String>,
+        local_app_data: Option<&Path>,
+        roaming_app_data: Option<&Path>,
+    ) -> Vec<LeftoverCandidate> {
+        Self::ide_with_progress(
+            installed_names,
+            local_app_data,
+            roaming_app_data,
+            &mut |_| true,
+        )
+    }
+
+    fn ide_with_progress(
+        installed_names: &HashSet<String>,
+        local_app_data: Option<&Path>,
+        roaming_app_data: Option<&Path>,
+        visit: &mut impl FnMut(&Path) -> bool,
+    ) -> Vec<LeftoverCandidate> {
+        let mut results = Vec::new();
+        let norm_installed: Vec<String> = installed_names
+            .iter()
+            .map(|s| s.to_lowercase().replace(['-', '_', ' ', '.'], ""))
+            .collect();
+
+        let is_installed = |tokens: &[&str]| -> bool {
+            tokens
+                .iter()
+                .any(|tok| norm_installed.iter().any(|app| app.contains(tok)))
+        };
+
+        // 1. JetBrains versioned IDE caches & configs (%LOCALAPPDATA%\JetBrains\* and %APPDATA%\JetBrains\*)
+        const JETBRAINS_PRODUCTS: &[(&str, &[&str])] = &[
+            ("pycharm", &["pycharm"]),
+            ("intellijidea", &["intellijidea", "intellij"]),
+            ("webstorm", &["webstorm"]),
+            ("clion", &["clion"]),
+            ("goland", &["goland"]),
+            ("rider", &["rider"]),
+            ("rustrover", &["rustrover"]),
+            ("datagrip", &["datagrip"]),
+            ("phpstorm", &["phpstorm"]),
+            ("rubymine", &["rubymine"]),
+            ("androidstudio", &["androidstudio"]),
+            ("fleet", &["fleet"]),
+        ];
+
+        for (base_opt, label) in [
+            (local_app_data, "JetBrains Local Cache"),
+            (roaming_app_data, "JetBrains Roaming Config"),
+        ] {
+            let Some(base) = base_opt else {
+                continue;
+            };
+            let jb_dir = base.join("JetBrains");
+            if !jb_dir.is_dir() || freemydisk_platform::is_link_or_reparse_point(&jb_dir) {
+                continue;
+            }
+            let Ok(entries) = std::fs::read_dir(&jb_dir) else {
+                continue;
+            };
+            let mut by_product: std::collections::HashMap<&'static str, Vec<(String, PathBuf)>> =
+                std::collections::HashMap::new();
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if !p.is_dir() || freemydisk_platform::is_link_or_reparse_point(&p) {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().to_string();
+                let lower = name.to_lowercase();
+                for &(prod, _) in JETBRAINS_PRODUCTS {
+                    if lower.starts_with(prod) && lower.len() > prod.len() {
+                        by_product.entry(prod).or_default().push((name, p));
+                        break;
+                    }
+                }
+            }
+            for (prod, mut versions) in by_product {
+                let tokens = JETBRAINS_PRODUCTS
+                    .iter()
+                    .find(|(p, _)| *p == prod)
+                    .map(|(_, t)| *t)
+                    .unwrap_or(&[]);
+                let parent_installed = is_installed(tokens);
+                // Sort descending so newest version (e.g. PyCharm2025.2) comes first.
+                versions.sort_by(|a, b| b.0.cmp(&a.0));
+                let skip_count = if parent_installed { 1 } else { 0 };
+                for (ver_name, path) in versions.into_iter().skip(skip_count) {
+                    let Some((size_bytes, item_count)) = Self::measure_with_progress(&path, visit)
+                    else {
+                        return Vec::new();
+                    };
+                    if size_bytes >= 512 * 1024 {
+                        let reason = if parent_installed {
+                            format!("{} — superseded older IDE version ({})", label, ver_name)
+                        } else {
+                            format!("{} — orphaned IDE data ({})", label, ver_name)
+                        };
+                        results.push(LeftoverCandidate {
+                            id: format!("fs:{}", path.to_string_lossy()),
+                            path_or_key: path.to_string_lossy().to_string(),
+                            kind: LeftoverKind::Filesystem,
+                            size_bytes,
+                            item_count,
+                            confidence: LeftoverConfidence::Medium,
+                            description: reason,
+                        });
+                    }
+                }
+            }
+        }
+
+        // 2. Orphaned Code/Cursor/Windsurf/VSCodium user-data folders when editor is not installed
+        const EDITORS: &[(&str, &[&str])] = &[
+            ("Cursor", &["cursor"]),
+            ("Windsurf", &["windsurf"]),
+            ("VSCodium", &["vscodium"]),
+            (
+                "Code - Insiders",
+                &["visualstudiocodeinsiders", "codeinsiders"],
+            ),
+        ];
+        if let Some(roaming) = roaming_app_data {
+            for &(dir_name, tokens) in EDITORS {
+                if is_installed(tokens) {
+                    continue;
+                }
+                let p = roaming.join(dir_name);
+                if p.is_dir() && !freemydisk_platform::is_link_or_reparse_point(&p) {
+                    let Some((size_bytes, item_count)) = Self::measure_with_progress(&p, visit)
+                    else {
+                        return Vec::new();
+                    };
+                    if size_bytes >= 1024 * 1024 {
+                        results.push(LeftoverCandidate {
+                            id: format!("fs:{}", p.to_string_lossy()),
+                            path_or_key: p.to_string_lossy().to_string(),
+                            kind: LeftoverKind::Filesystem,
+                            size_bytes,
+                            item_count,
+                            confidence: LeftoverConfidence::Low,
+                            description: format!("Orphaned IDE profile data ({})", dir_name),
+                        });
+                    }
+                }
+            }
+        }
+
         results
     }
 
@@ -406,5 +606,92 @@ impl FilesystemLeftoverScanner {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod ide_orphan_tests {
+    use super::*;
+
+    #[test]
+    fn cancelled_walk_does_not_return_partial_metrics() {
+        let tmp = tempfile::tempdir().unwrap();
+        for n in 0..4 {
+            std::fs::write(tmp.path().join(n.to_string()), [0; 7]).unwrap();
+        }
+        let mut seen = 0;
+        let result = FilesystemLeftoverScanner::measure_with_progress(tmp.path(), &mut |_| {
+            seen += 1;
+            seen < 2
+        });
+        assert_eq!(result, None);
+        assert_eq!(seen, 2);
+        assert_eq!(
+            FilesystemLeftoverScanner::calculate_dir_metrics(tmp.path()),
+            (28, 4)
+        );
+    }
+
+    #[test]
+    fn metrics_do_not_follow_redirected_folders() {
+        let home = tempfile::tempdir().unwrap();
+        let files = home.path().join("files");
+        let link = home.path().join("link");
+        std::fs::create_dir(&files).unwrap();
+        std::fs::write(files.join("data"), [1; 9]).unwrap();
+        assert_eq!(
+            FilesystemLeftoverScanner::calculate_dir_metrics(&files),
+            (9, 1)
+        );
+        #[cfg(windows)]
+        let result = std::os::windows::fs::symlink_dir(&files, &link);
+        #[cfg(unix)]
+        let result = std::os::unix::fs::symlink(&files, &link);
+        if let Err(e) = result {
+            assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied);
+            return;
+        }
+        assert_eq!(
+            FilesystemLeftoverScanner::calculate_dir_metrics(&link),
+            (0, 0)
+        );
+        assert_eq!(
+            FilesystemLeftoverScanner::calculate_dir_metrics(home.path()).0,
+            9
+        );
+    }
+
+    #[test]
+    fn detects_superseded_and_orphaned_jetbrains_ide_dirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let local = tmp.path().join("Local");
+        let roaming = tmp.path().join("Roaming");
+        // PyCharm is still installed: older version should be flagged, newest kept.
+        let py_old = local.join("JetBrains/PyCharm2023.2");
+        let py_new = local.join("JetBrains/PyCharm2025.1");
+        std::fs::create_dir_all(&py_old).unwrap();
+        std::fs::create_dir_all(&py_new).unwrap();
+        std::fs::write(py_old.join("cache.bin"), vec![0u8; 700 * 1024]).unwrap();
+        std::fs::write(py_new.join("cache.bin"), vec![0u8; 700 * 1024]).unwrap();
+        // WebStorm is NOT installed: its cache should be flagged.
+        let ws = local.join("JetBrains/WebStorm2024.1");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("index.bin"), vec![0u8; 600 * 1024]).unwrap();
+        // Shared Toolbox folder must never be flagged.
+        let tb = local.join("JetBrains/Toolbox");
+        std::fs::create_dir_all(&tb).unwrap();
+        std::fs::write(tb.join("data.bin"), vec![0u8; 900 * 1024]).unwrap();
+
+        let installed = HashSet::from(["jetbrains pycharm 2025.1".to_string()]);
+        let found = FilesystemLeftoverScanner::scan_ide_orphans_in(
+            &installed,
+            Some(&local),
+            Some(&roaming),
+        );
+        let paths: Vec<String> = found.iter().map(|c| c.path_or_key.clone()).collect();
+        assert!(paths.iter().any(|p| p.ends_with("PyCharm2023.2")));
+        assert!(!paths.iter().any(|p| p.ends_with("PyCharm2025.1")));
+        assert!(paths.iter().any(|p| p.ends_with("WebStorm2024.1")));
+        assert!(!paths.iter().any(|p| p.ends_with("Toolbox")));
     }
 }

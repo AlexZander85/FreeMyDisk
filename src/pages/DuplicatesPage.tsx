@@ -5,6 +5,7 @@ import { useI18nStore } from "@/i18n";
 import { useSettingsStore } from "@/stores/settings-store";
 import { toast } from "@/stores/toast-store";
 import { useScanProgress, useScanProgressStore } from "@/stores/scan-progress-store";
+import { useScanOperation } from "@/hooks/useScanOperation";
 import { WinUIButton } from "@/components/winui/WinUIButton";
 import { Page, PageHeader, Card, StatCard, Badge, ProgressBar, FilterTabs, EmptyState, ActionBar } from "@/components/ui";
 import {
@@ -33,6 +34,7 @@ import {
 } from "@/components/cleanup/FailedTrashDialog";
 import { selectedSavingsBytes } from "@/utils/duplicate-savings";
 import { useEscapeKey } from "@/hooks/useEscapeKey";
+import { PackageDuplicatesView } from "@/components/storage/PackageDuplicatesView";
 
 interface StorageVolumeInfo {
   mount_point: string;
@@ -196,15 +198,16 @@ const ScanProgressCard: React.FC<{
   );
 };
 
-export const DuplicatesPage: React.FC = () => {
-  const { t } = useI18nStore();
+export const DuplicatesPage: React.FC<{ initialDrive?: string }> = ({ initialDrive }) => {
+  const { t, locale } = useI18nStore();
+  const [pageSection, setPageSection] = useState<"general" | "packages">("general");
   const { confirmBeforeDelete } = useSettingsStore();
   const [volumes, setVolumes] = useState<StorageVolumeInfo[]>([]);
-  const [scanning, setScanning] = useState(false);
+  const { scanning, begin, cancel } = useScanOperation("duplicates");
   const [trashing, setTrashing] = useState(false);
   const [scanResult, setScanResult] = useState<DuplicateScanResult | null>(null);
   const [disposalSummary, setDisposalSummary] = useState<DisposalSummary | null>(null);
-  const [selectedDrive, setSelectedDrive] = useState<string>("ALL");
+  const [selectedDrive, setSelectedDrive] = useState<string>(initialDrive || "ALL");
   const [minSizeKb, setMinSizeKb] = useState<number>(10240); // 10 MB safe default
   const [searchFilter, setSearchFilter] = useState<string>("");
   const [hideHardlinks, setHideHardlinks] = useState<boolean>(false);
@@ -249,7 +252,7 @@ export const DuplicatesPage: React.FC = () => {
   };
 
   const handleScan = async (targetDrive = selectedDrive, minKb = minSizeKb) => {
-    setScanning(true);
+    const scan = begin();
     setDisposalSummary(null);
     try {
       const rootsToScan =
@@ -261,6 +264,7 @@ export const DuplicatesPage: React.FC = () => {
         roots: rootsToScan,
         minSizeBytes: minKb * 1024,
       });
+      if (!scan.isCurrent()) return;
       setScanResult(res);
       // Expand all groups by default
       const allIds = new Set(res.groups.map((g) => g.group_id));
@@ -273,16 +277,7 @@ export const DuplicatesPage: React.FC = () => {
         console.error("Duplicate scan failed:", e);
       }
     } finally {
-      setScanning(false);
-    }
-  };
-
-  const handleCancelScan = async () => {
-    try {
-      await invoke("cancel_active_scan", { kind: "duplicates" });
-      setScanning(false);
-    } catch (e) {
-      console.error("Failed to cancel scan:", e);
+      scan.finish();
     }
   };
 
@@ -587,6 +582,23 @@ export const DuplicatesPage: React.FC = () => {
         }
       />
 
+      {/* Top-level mode switch: General Files/Folders vs Cross-Drive Package & Cache Duplicates */}
+      <FilterTabs<"general" | "packages">
+        items={[
+          { id: "general", label: locale === "ru" ? "Файлы и папки" : "Files & Folders" },
+          {
+            id: "packages",
+            label: locale === "ru" ? "Пакеты и кэши (C: ↔ D: ↔ G:)" : "Packages & Caches (C: ↔ D: ↔ G:)",
+          },
+        ]}
+        value={pageSection}
+        onChange={setPageSection}
+      />
+
+      {pageSection === "packages" ? (
+        <PackageDuplicatesView volumes={volumes} />
+      ) : (
+        <>
       {/* Drive picker */}
       {volumes.length > 0 && (
         <Card className="space-y-3">
@@ -676,7 +688,7 @@ export const DuplicatesPage: React.FC = () => {
           title={t.duplicates.scanning}
           subtitle={`${scanTargetLabel} · ${t.duplicates.minSize} ≥ ${formatBytes(minSizeKb * 1024)}`}
           cancelLabel={t.duplicates.cancelScan}
-          onCancel={handleCancelScan}
+          onCancel={cancel}
         />
       ) : trashing ? (
         <ScanProgressCard scanType="disposal" title={t.duplicates.recyclingTitle} />
@@ -1076,6 +1088,8 @@ export const DuplicatesPage: React.FC = () => {
             else if (removed.size > 0) handleScan();
           }}
         />
+      )}
+        </>
       )}
     </Page>
   );

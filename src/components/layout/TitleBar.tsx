@@ -24,7 +24,7 @@ const captionButton =
  * the right, and the rest of the bar is a drag region. Language and GitHub live
  * in Settings and the sidebar footer.
  */
-export const TitleBar: React.FC<TitleBarProps> = ({ title = "FreeMyDisk" }) => {
+export const TitleBar: React.FC<TitleBarProps> = ({ title = "DiskSpace" }) => {
   const [isMaximized, setIsMaximized] = useState(false);
 
   useEffect(() => {

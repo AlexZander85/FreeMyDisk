@@ -1,0 +1,16 @@
+[project]
+id = "project_ruff"
+name = "Ruff"
+description = "Ruff lint cache"
+
+[[detection]]
+marker_file = "ruff.toml"
+
+[[detection]]
+marker_file = ".ruff.toml"
+
+[[artifacts]]
+relative_path = ".ruff_cache"
+category = "cache"
+risk = "caution"
+verified_rebuildable = true

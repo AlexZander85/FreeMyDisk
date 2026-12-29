@@ -5,6 +5,7 @@ import { useI18nStore } from "@/i18n";
 import { useSettingsStore } from "@/stores/settings-store";
 import { toast } from "@/stores/toast-store";
 import { useScanProgress, useScanProgressStore } from "@/stores/scan-progress-store";
+import { useScanOperation } from "@/hooks/useScanOperation";
 import { WinUIButton } from "@/components/winui/WinUIButton";
 import { Page, PageHeader, Card, StatCard, Badge, ProgressBar, FilterTabs, EmptyState, ActionBar } from "@/components/ui";
 import {
@@ -114,17 +115,17 @@ const MIN_SIZE_OPTIONS: Array<{ mb: number; label: string }> = [
 const controlClass =
   "h-8 rounded-md bg-[var(--bg-input)] border border-[var(--border-card)] text-sm text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent)] disabled:opacity-50";
 
-export const LargeFilesPage: React.FC = () => {
+export const LargeFilesPage: React.FC<{ initialDrive?: string }> = ({ initialDrive }) => {
   const { t } = useI18nStore();
   const { confirmBeforeDelete, largeFileThresholdMb } = useSettingsStore();
   const [volumes, setVolumes] = useState<StorageVolumeInfo[]>([]);
   // Starts at the threshold chosen in Settings; the picker changes it for this visit.
   const [minSizeMb, setMinSizeMb] = useState<number>(largeFileThresholdMb);
-  const [selectedDrive, setSelectedDrive] = useState<string>("ALL");
+  const [selectedDrive, setSelectedDrive] = useState<string>(initialDrive || "ALL");
   const [activeCategory, setActiveCategory] = useState<string>("All");
   const [searchQuery, setSearchQuery] = useState<string>("");
   const [sortBy, setSortBy] = useState<"size-desc" | "size-asc" | "date-desc" | "name">("size-desc");
-  const [scanning, setScanning] = useState(false);
+  const { scanning, begin, cancel } = useScanOperation("large_files");
   const [scanResult, setScanResult] = useState<LargeFilesScanResult | null>(null);
   const [trashingPath, setTrashingPath] = useState<string | null>(null);
   const [notification, setNotification] = useState<string | null>(null);
@@ -162,7 +163,7 @@ export const LargeFilesPage: React.FC = () => {
   };
 
   const handleScan = async (targetDrive = selectedDrive, minMb = minSizeMb) => {
-    setScanning(true);
+    const scan = begin();
     setNotification(null);
     setSelectedPaths(new Set());
     setLastSelectedIndex(null);
@@ -176,8 +177,9 @@ export const LargeFilesPage: React.FC = () => {
         roots: rootsToScan,
         minSizeBytes: minMb * 1024 * 1024,
       });
-      setScanResult(res);
+      if (scan.isCurrent()) setScanResult(res);
     } catch (e: any) {
+      if (!scan.isCurrent()) return;
       const errStr = String(e || "");
       if (errStr.toLowerCase().includes("cancel") || errStr.toLowerCase().includes("aborted")) {
         setNotification(t.largeFiles.scanCancelledByUser);
@@ -186,18 +188,7 @@ export const LargeFilesPage: React.FC = () => {
         setNotification(fill(t.largeFiles.scanFailed, { error: errStr }));
       }
     } finally {
-      setScanning(false);
-    }
-  };
-
-  const handleCancelScan = async () => {
-    try {
-      await invoke("cancel_active_scan", { kind: "large_files" });
-      setScanning(false);
-      setNotification(t.largeFiles.scanCancelled);
-      setTimeout(() => setNotification(null), 4000);
-    } catch (e) {
-      console.error("Failed to cancel scan:", e);
+      scan.finish();
     }
   };
 
@@ -645,7 +636,7 @@ export const LargeFilesPage: React.FC = () => {
           scanType="large_files"
           title={t.largeFiles.scanning}
           subtitle={fill(t.largeFiles.scanTarget, { target: scanTargetLabel, size: minSizeMb })}
-          onCancel={handleCancelScan}
+          onCancel={cancel}
         />
       ) : !scanResult ? (
         <EmptyState

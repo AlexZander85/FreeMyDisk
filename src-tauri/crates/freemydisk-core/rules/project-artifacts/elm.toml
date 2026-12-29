@@ -1,0 +1,13 @@
+[project]
+id = "project_elm"
+name = "Elm"
+description = "Elm compiler working directory"
+
+[[detection]]
+marker_file = "elm.json"
+
+[[artifacts]]
+relative_path = "elm-stuff"
+category = "cache"
+risk = "caution"
+verified_rebuildable = true

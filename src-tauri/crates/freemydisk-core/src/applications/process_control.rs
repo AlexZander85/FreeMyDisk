@@ -42,6 +42,7 @@ impl ProcessController {
         }
 
         unsafe extern "system" fn enum_window_callback(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            // SAFETY: The enclosing EnumWindows call supplies this exclusive stack pointer.
             let data = &mut *(lparam as *mut EnumData);
             let mut proc_id = 0u32;
             GetWindowThreadProcessId(hwnd, &mut proc_id);
@@ -56,6 +57,7 @@ impl ProcessController {
             hwnds: Vec::new(),
         };
 
+        // SAFETY: EnumWindows calls synchronously with the unique stack EnumData pointer and retains no reference.
         unsafe {
             EnumWindows(
                 Some(enum_window_callback),
@@ -65,6 +67,7 @@ impl ProcessController {
 
         // Send WM_CLOSE to all top-level windows of this process
         for hwnd in data.hwnds {
+            // SAFETY: WM_CLOSE has no pointer payload. Windows checks the enumerated HWND.
             unsafe {
                 PostMessageW(hwnd, WM_CLOSE, 0, 0);
             }
@@ -90,6 +93,22 @@ impl ProcessController {
         Ok(!Self::is_process_alive(pid))
     }
 
+    pub fn close_matching(procs: &[RawRunningProcess], names: &std::collections::HashSet<String>) {
+        let mut closed_any = false;
+        for p in procs
+            .iter()
+            .filter(|p| names.contains(&p.name.to_lowercase()))
+        {
+            if Self::graceful_terminate(p.pid, &p.name).unwrap_or(false) {
+                closed_any = true;
+            }
+        }
+        if closed_any {
+            // Give Windows a moment to release locks on memory-mapped cache files.
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }
+    }
+
     /// Checks if a PID is currently running
     pub fn is_process_alive(pid: u32) -> bool {
         #[cfg(target_os = "windows")]
@@ -101,6 +120,7 @@ impl ProcessController {
 
             const STILL_ACTIVE: u32 = 259;
 
+            // SAFETY: Only a successful OpenProcess handle is queried and closed, with exit_code writable.
             unsafe {
                 let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
                 if handle.is_null() {

@@ -149,6 +149,7 @@ export const ProgressBar: React.FC<{ value: number; tone?: Tone; className?: str
 export interface TabItem<T extends string> {
   id: T;
   label: React.ReactNode;
+  title?: string;
   count?: React.ReactNode;
 }
 
@@ -171,6 +172,8 @@ export function FilterTabs<T extends string>({
         return (
           <button
             key={it.id}
+            title={it.title}
+            aria-label={it.title}
             onClick={() => onChange(it.id)}
             className={cx(
               "h-8 px-3 rounded-md text-sm whitespace-nowrap transition-colors inline-flex items-center gap-2",

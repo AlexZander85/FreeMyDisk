@@ -17,8 +17,10 @@ import {
   CheckmarkCircle20Regular,
   Gauge20Regular,
   Search20Regular,
+  Clock20Regular,
 } from "@fluentui/react-icons";
 import { useEscapeKey } from "@/hooks/useEscapeKey";
+import { BootOptimizerView } from "@/components/startup/BootOptimizerView";
 
 export interface StartupItem {
   id: string;
@@ -41,7 +43,11 @@ const fill = (template: string, vars: Record<string, string | number>): string =
   template.replace(/\{(\w+)\}/g, (m, k: string) => (k in vars ? String(vars[k]) : m));
 
 export const StartupPage: React.FC = () => {
-  const { t } = useI18nStore();
+  const { t, locale } = useI18nStore();
+  const ru = locale === "ru";
+  const [pageTab, setPageTab] = useState<"programs" | "boot">("programs");
+  const [bootRefreshToken, setBootRefreshToken] = useState(0);
+  const [delayingId, setDelayingId] = useState<string | null>(null);
   const [items, setItems] = useState<StartupItem[]>([]);
   const [loading, setLoading] = useState(false);
   const [actionSuccess, setActionSuccess] = useState<string | null>(null);
@@ -135,6 +141,25 @@ export const StartupPage: React.FC = () => {
     }
   };
 
+  const handleDelayStartup = async (item: StartupItem) => {
+    setDelayingId(item.id);
+    setErrorBanner(null);
+    try {
+      const msg = await invoke<string>("delay_startup_item_cmd", {
+        itemId: item.id,
+        delaySecs: 120,
+      });
+      setActionSuccess(msg);
+      setTimeout(() => setActionSuccess(null), 6000);
+      await loadStartupItems();
+      setBootRefreshToken((n) => n + 1);
+    } catch (e) {
+      setErrorBanner(String(e));
+    } finally {
+      setDelayingId(null);
+    }
+  };
+
   const filteredItems = useMemo(() => {
     return items.filter((item) => {
       const q = searchQuery.toLowerCase();
@@ -176,14 +201,28 @@ export const StartupPage: React.FC = () => {
         actions={
           <WinUIButton
             variant="standard"
-            onClick={loadStartupItems}
-            disabled={loading}
-            icon={<ArrowClockwise20Regular className={`w-4 h-4 ${loading ? "animate-spin" : ""}`} />}
+            onClick={pageTab === "programs" ? loadStartupItems : () => setBootRefreshToken((n) => n + 1)}
+            disabled={pageTab === "programs" && loading}
+            icon={<ArrowClockwise20Regular className={`w-4 h-4 ${pageTab === "programs" && loading ? "animate-spin" : ""}`} />}
           >
-            {loading ? t.common.scanning : t.common.refresh}
+            {pageTab === "programs" && loading ? t.common.scanning : t.common.refresh}
           </WinUIButton>
         }
       />
+
+      <FilterTabs<"programs" | "boot">
+        items={[
+          { id: "programs", label: ru ? "Программы автозагрузки" : "Startup Programs", count: items.length },
+          { id: "boot", label: ru ? "Ускорение загрузки и замедлители" : "Boot Speed-Up & Culprits" },
+        ]}
+        value={pageTab}
+        onChange={setPageTab}
+      />
+
+      {pageTab === "boot" ? (
+        <BootOptimizerView refreshToken={bootRefreshToken} onStartupChanged={loadStartupItems} />
+      ) : (
+        <>
 
       {/* Notices */}
       {actionSuccess && (
@@ -322,6 +361,20 @@ export const StartupPage: React.FC = () => {
                     <span className="w-8" />
                   )}
 
+                  {!item.is_critical && item.enabled && !item.id.startsWith("hklm:") && (
+                    <span title={ru ? "Отложить запуск на 2 минуты через Планировщик (без фоновых служб)" : "Delay launch by 2 minutes via Task Scheduler"}>
+                      <WinUIButton
+                        variant="subtle"
+                        size="sm"
+                        disabled={delayingId !== null}
+                        onClick={() => handleDelayStartup(item)}
+                        icon={<Clock20Regular className="w-4 h-4 text-[var(--text-secondary)]" />}
+                      >
+                        {ru ? "Отложить" : "Delay"}
+                      </WinUIButton>
+                    </span>
+                  )}
+
                   <span
                     title={item.is_critical ? t.startup.cannotDisableCritical : undefined}
                     className="w-[92px] flex"
@@ -391,6 +444,8 @@ export const StartupPage: React.FC = () => {
             </div>
           </Card>
         </div>
+      )}
+        </>
       )}
     </Page>
   );

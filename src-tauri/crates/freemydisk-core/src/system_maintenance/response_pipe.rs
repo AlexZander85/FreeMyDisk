@@ -13,7 +13,7 @@ pub const PIPE_PREFIX: &str = r"\\.\pipe\freemydisk-elev-";
 #[cfg(target_os = "windows")]
 pub struct ResponsePipe {
     name: String,
-    reader: std::thread::JoinHandle<Vec<u8>>,
+    reader: std::thread::JoinHandle<std::io::Result<Vec<u8>>>,
 }
 
 #[cfg(target_os = "windows")]
@@ -35,6 +35,7 @@ impl ResponsePipe {
         let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
         // FILE_FLAG_FIRST_PIPE_INSTANCE: fails if another process already
         // created this name, so the pipe cannot be squatted.
+        // SAFETY: wide is terminated and null security attributes select the default descriptor.
         let handle = unsafe {
             CreateNamedPipeW(
                 wide.as_ptr(),
@@ -50,6 +51,7 @@ impl ResponsePipe {
         if handle == INVALID_HANDLE_VALUE {
             return Err(std::io::Error::last_os_error());
         }
+        // SAFETY: The handle is valid and ownership passes exactly once to File.
         let mut pipe = unsafe { std::fs::File::from_raw_handle(handle as _) };
 
         let reader = std::thread::spawn(move || {
@@ -57,22 +59,33 @@ impl ResponsePipe {
             const ERROR_PIPE_CONNECTED: u32 = 535;
             // ERROR_PIPE_CONNECTED: the writer connected before this call.
             // ERROR_NO_DATA: it also already closed; what it wrote is still buffered.
+            // SAFETY: File holds the synchronous server handle throughout the call, so no OVERLAPPED is required.
             let connected = unsafe {
                 ConnectNamedPipe(pipe.as_raw_handle() as _, std::ptr::null_mut()) != 0
                     || matches!(GetLastError(), ERROR_PIPE_CONNECTED | ERROR_NO_DATA)
             };
-            let mut data = Vec::new();
-            if connected {
-                let mut buf = [0u8; 4096];
-                // The writer closing its end ends the read (ERROR_BROKEN_PIPE).
-                while let Ok(n) = pipe.read(&mut buf) {
-                    if n == 0 || data.len() > 1024 * 1024 {
-                        break;
-                    }
-                    data.extend_from_slice(&buf[..n]);
-                }
+            if !connected {
+                return Err(std::io::Error::last_os_error());
             }
-            data
+            let mut data = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                // The writer closing its end ends the read (ERROR_BROKEN_PIPE).
+                let n = match pipe.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => break,
+                    Err(e) => return Err(e),
+                };
+                if data.len() + n > 1024 * 1024 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "Helper response exceeds 1 MiB",
+                    ));
+                }
+                data.extend_from_slice(&buf[..n]);
+            }
+            Ok(data)
         });
 
         Ok(Self { name, reader })
@@ -86,10 +99,24 @@ impl ResponsePipe {
     /// if it never connected (the UAC prompt was cancelled), the wait is ended
     /// by connecting once from here, and the response is empty.
     pub fn finish(self) -> Vec<u8> {
+        self.try_finish().unwrap_or_else(|e| {
+            log::warn!("Failed to receive helper response: {e}");
+            Vec::new()
+        })
+    }
+
+    pub fn try_finish(self) -> std::io::Result<Vec<u8>> {
         if !self.reader.is_finished() {
-            let _ = std::fs::OpenOptions::new().write(true).open(&self.name);
+            if let Err(e) = std::fs::OpenOptions::new().write(true).open(&self.name) {
+                // The helper may already own the only instance or have completed its response.
+                if e.kind() != std::io::ErrorKind::NotFound && e.raw_os_error() != Some(231) {
+                    return Err(e);
+                }
+            }
         }
-        self.reader.join().unwrap_or_default()
+        self.reader
+            .join()
+            .map_err(|_| std::io::Error::other("Helper response reader failed"))?
     }
 }
 

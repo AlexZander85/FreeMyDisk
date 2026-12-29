@@ -2,6 +2,19 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SettingState(bool);
+
+impl SettingState {
+    pub const ENABLED: Self = Self(true);
+    pub const DISABLED: Self = Self(false);
+
+    pub const fn is_enabled(self) -> bool {
+        self.0
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum PlatformError {
     #[error("I/O error: {0}")]
@@ -158,7 +171,11 @@ pub struct RawStartupEntry {
 
 pub trait PlatformStartup: Send + Sync {
     fn list_startup_entries(&self) -> Result<Vec<RawStartupEntry>, PlatformError>;
-    fn set_startup_entry_state(&self, entry_id: &str, enable: bool) -> Result<(), PlatformError>;
+    fn set_startup_entry_state(
+        &self,
+        entry_id: &str,
+        enable: SettingState,
+    ) -> Result<(), PlatformError>;
     fn delete_startup_entry(&self, entry_id: &str) -> Result<(), PlatformError>;
 }
 
@@ -247,6 +264,10 @@ pub enum MaintenanceTaskKind {
     DnsCacheFlush,
     SearchIndexRebuild,
     WindowsUpdateCacheCleanup,
+    WinSxSCleanup,
+    WindowsOldCleanup,
+    DriverStorePrune,
+    CreateRestorePoint,
     NetworkStackReset,
     PrintQueuePurge,
     AudioServiceReset,
@@ -368,14 +389,37 @@ pub struct ExplorerSettings {
 
 pub trait PlatformOptimization: Send + Sync {
     fn get_hibernation_status(&self) -> Result<HibernationInfo, PlatformError>;
-    fn set_hibernation_state(&self, enable: bool) -> Result<(), PlatformError>;
+    fn set_hibernation_state(&self, enable: SettingState) -> Result<(), PlatformError>;
     fn get_storage_sense_status(&self) -> Result<bool, PlatformError>;
-    fn set_storage_sense_state(&self, enable: bool) -> Result<(), PlatformError>;
+    fn set_storage_sense_state(&self, enable: SettingState) -> Result<(), PlatformError>;
     fn clean_delivery_optimization_cache(&self) -> Result<u64, PlatformError>;
     fn get_paging_file_info(&self) -> Result<PagingFileInfo, PlatformError>;
     fn get_explorer_settings(&self) -> Result<ExplorerSettings, PlatformError>;
-    fn set_explorer_setting(&self, setting_key: &str, enable: bool) -> Result<(), PlatformError>;
+    fn set_explorer_setting(
+        &self,
+        setting_key: &str,
+        enable: SettingState,
+    ) -> Result<(), PlatformError>;
     fn trim_process_working_set(&self) -> Result<(), PlatformError> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod setting_tests {
+    use super::*;
+
+    #[test]
+    fn preserves_boolean_ipc_contract() {
+        for (json, state) in [
+            ("true", SettingState::ENABLED),
+            ("false", SettingState::DISABLED),
+        ] {
+            assert_eq!(serde_json::from_str::<SettingState>(json).unwrap(), state);
+            assert_eq!(serde_json::to_string(&state).unwrap(), json);
+        }
+        for invalid in ["null", "1", "\"false\""] {
+            assert!(serde_json::from_str::<SettingState>(invalid).is_err());
+        }
     }
 }

@@ -1,0 +1,16 @@
+[project]
+id = "project_yarn"
+name = "Yarn"
+description = "Local archives that may be part of a zero-install project"
+
+[[detection]]
+marker_file = "yarn.lock"
+
+[[detection]]
+marker_file = ".yarnrc.yml"
+
+[[artifacts]]
+relative_path = ".yarn/cache"
+category = "cache"
+risk = "caution"
+verified_rebuildable = false

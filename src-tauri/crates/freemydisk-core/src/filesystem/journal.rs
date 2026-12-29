@@ -213,11 +213,11 @@ impl CrashRecoveryJournal {
         let mut results = Vec::new();
 
         for record in in_flight {
-            if let Some(staging) = &record.staging_path {
+            if let Some(staging) = record.staging_path {
                 if staging.exists() {
                     if !record.target_path.exists() {
                         // Branch A: Target free, restore staged file to original location
-                        if let Err(e) = std::fs::rename(staging, &record.target_path) {
+                        if let Err(e) = std::fs::rename(&staging, &record.target_path) {
                             log::error!(
                                 "Failed to restore staged file '{}': {}",
                                 staging.display(),
@@ -228,10 +228,10 @@ impl CrashRecoveryJournal {
                             self.set_status(record.id, "requires_manual_review")?;
                             results.push(RemediationResult {
                                 id: record.id,
-                                target_path: record.target_path.clone(),
+                                target_path: record.target_path,
                                 outcome:
                                     RemediationOutcome::ConflictTargetExistsRequiresManualReview(
-                                        staging.clone(),
+                                        staging,
                                     ),
                             });
                             continue;
@@ -245,7 +245,7 @@ impl CrashRecoveryJournal {
                                 id: record.id,
                                 target_path: record.target_path.clone(),
                                 outcome: RemediationOutcome::RestoredToOriginalPath(
-                                    record.target_path.clone(),
+                                    record.target_path,
                                 ),
                             });
                             continue;
@@ -259,9 +259,9 @@ impl CrashRecoveryJournal {
                         )?;
                         results.push(RemediationResult {
                             id: record.id,
-                            target_path: record.target_path.clone(),
+                            target_path: record.target_path,
                             outcome: RemediationOutcome::ConflictTargetExistsRequiresManualReview(
-                                staging.clone(),
+                                staging,
                             ),
                         });
                         continue;
@@ -273,7 +273,7 @@ impl CrashRecoveryJournal {
             self.set_status(record.id, "interrupted_noop")?;
             results.push(RemediationResult {
                 id: record.id,
-                target_path: record.target_path.clone(),
+                target_path: record.target_path,
                 outcome: RemediationOutcome::StagingMissingNoOp,
             });
         }
@@ -520,6 +520,7 @@ impl CrashRecoveryJournal {
             let mut free_bytes_available: u64 = 0;
             let mut total_bytes: u64 = 0;
             let mut total_free_bytes: u64 = 0;
+            // SAFETY: The root is NUL-terminated and all three u64 outputs are distinct and writable.
             let res = unsafe {
                 windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
                     wide.as_ptr(),

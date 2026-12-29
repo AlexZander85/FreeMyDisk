@@ -2,7 +2,7 @@ import React, { useEffect, useState, useMemo } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { NavTab } from "@/components/layout/Sidebar";
 import { useSettingsStore } from "@/stores/settings-store";
-import { useI18nStore } from "@/i18n";
+import { useI18nStore, localizeRuleName } from "@/i18n";
 import { toast } from "@/stores/toast-store";
 import { useScanProgress, useScanProgressStore } from "@/stores/scan-progress-store";
 import { useCleanupScanStore } from "@/stores/cleanup-scan-store";
@@ -32,6 +32,7 @@ import {
 import { Page, PageHeader, Card, Badge, ProgressBar, FilterTabs, SectionTitle } from "@/components/ui";
 import { WinUIButton } from "@/components/winui/WinUIButton";
 import { useEscapeKey } from "@/hooks/useEscapeKey";
+import { useDashboardIdle } from "@/hooks/useDashboardIdle";
 
 interface StorageVolumeInfo {
   mount_point: string;
@@ -123,12 +124,19 @@ interface RecycleBinStatus {
   item_count: number;
 }
 
+interface DashboardNavOptions {
+  drive?: string;
+  cleanupTab?: "system" | "projects" | "aiAndToolchains";
+  autoScan?: boolean;
+}
+
 interface DashboardPageProps {
-  onNavigate: (tab: NavTab) => void;
+  onNavigate: (tab: NavTab, options?: DashboardNavOptions) => void;
 }
 
 export const DashboardPage: React.FC<DashboardPageProps> = ({ onNavigate }) => {
-  const { t } = useI18nStore();
+  const { t, locale } = useI18nStore();
+  const ru = locale === "ru";
   const [volumes, setVolumes] = useState<StorageVolumeInfo[]>([]);
   const [selectedVolumeIdx, setSelectedVolumeIdx] = useState<number>(0);
   const [ruleSummaries, setRuleSummaries] = useState<RuleScanSummary[]>([]);
@@ -147,7 +155,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({ onNavigate }) => {
   const [rescueResult, setRescueResult] = useState<EmergencyRescueResult | null>(null);
   const [rescueError, setRescueError] = useState<string | null>(null);
 
-  const [scanning, setScanning] = useState(false);
+  const [scanning, setScanning] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [scanProgress, setScanProgress] = useState<number>(0);
   const [scanStage, setScanStage] = useState<string>("");
@@ -156,6 +164,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({ onNavigate }) => {
   const [lastClean, setLastClean] = useState<DisposalSummary | null>(null);
   const [requirements, setRequirements] = useState<QuickCleanRequirements | null>(null);
   const [boostingRam, setBoostingRam] = useState(false);
+  useDashboardIdle(scanning || refreshing || cleaning || rescuing || emptyingBin || emptyingAsAdmin || boostingRam);
 
   const { alwaysTrashOverride } = useSettingsStore();
 
@@ -183,23 +192,20 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({ onNavigate }) => {
 
   const loadInitialData = async () => {
     try {
-      const [vols, vit, startups, rbin] = await Promise.all([
-        invoke<StorageVolumeInfo[]>("get_storage_volumes").catch(() => []),
-        invoke<SystemVitals>("get_system_vitals").catch(() => null),
-        invoke<StartupItem[]>("get_startup_items").catch(() => []),
-        invoke<RecycleBinStatus>("get_recycle_bin_status").catch(() => null),
+      await Promise.all([
+        invoke<StorageVolumeInfo[]>("get_storage_volumes").then((vols) => {
+          if (vols.length > 0) setVolumes(vols);
+        }),
+        invoke<SystemVitals>("get_system_vitals").then(setVitals),
+        invoke<StartupItem[]>("get_startup_items").then(setStartupItems),
+        invoke<RecycleBinStatus>("get_recycle_bin_status").then(setRecycleBin),
+        invoke<{ files: number; bytes: number }>("get_recycle_bin_contents")
+          .then((c) => {
+            setBinFiles(c.files);
+            setBinDiskBytes(c.bytes);
+          })
+          .catch(() => setBinFiles(null)),
       ]);
-
-      if (vols.length > 0) setVolumes(vols);
-      if (vit) setVitals(vit);
-      if (startups) setStartupItems(startups);
-      if (rbin) setRecycleBin(rbin);
-      invoke<{ files: number; bytes: number }>("get_recycle_bin_contents")
-        .then((c) => {
-          setBinFiles(c.files);
-          setBinDiskBytes(c.bytes);
-        })
-        .catch(() => setBinFiles(null));
     } catch (e) {
       console.error("Failed to load dashboard data:", e);
       // Without this the page looks empty, as if there were nothing to show.
@@ -227,10 +233,15 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({ onNavigate }) => {
     if (cached) {
       setRuleSummaries(cached);
       setScanCompleted(true);
+      setScanning(false);
       loadRequirements(cached);
-    } else {
-      handleStartScan();
+      return;
     }
+    // Leave the first frame for the dashboard and skip the scan if navigation already changed.
+    let frame = window.requestAnimationFrame(() => {
+      frame = window.requestAnimationFrame(() => void handleStartScan());
+    });
+    return () => window.cancelAnimationFrame(frame);
   }, []);
 
   // Undefined until the drive list has loaded; nothing is shown in its place.
@@ -278,6 +289,27 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({ onNavigate }) => {
     return { rules, bytes, adminBytes, lockedBytes, lockedApps: Array.from(lockedApps) };
   }, [ruleSummaries, requirements]);
   const quickCleanRules = quickClean.rules;
+  const quickCleanMeta = useMemo(() => {
+    const driveMap = new Map<string, number>();
+    const seenPaths = new Set<string>();
+    for (const r of quickCleanRules) {
+      for (const c of r.candidates) {
+        const key = c.path.toLowerCase();
+        if (seenPaths.has(key)) continue;
+        seenPaths.add(key);
+        const match = /^([A-Za-z]:)/.exec(c.path);
+        const drive = match ? match[1].toUpperCase() : "C:";
+        driveMap.set(drive, (driveMap.get(drive) ?? 0) + c.size_bytes);
+      }
+    }
+    const byDrive = Array.from(driveMap.entries())
+      .filter(([, b]) => b > 0)
+      .sort((a, b) => b[1] - a[1]);
+    const topRules = [...quickCleanRules]
+      .sort((a, b) => b.total_bytes - a.total_bytes)
+      .slice(0, 4);
+    return { byDrive, topRules };
+  }, [quickCleanRules]);
   // Paths that several rules match are counted once; items that need
   // administrator rights are left out, as the one-click clean leaves them.
   const totalCleanableBytes = useDedupedBytes(
@@ -292,7 +324,8 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({ onNavigate }) => {
   const cleanupProgress = useScanProgress("cleanup");
   const rescueProgress = useScanProgress("rescue");
   const binProgress = useScanProgress("recycle_bin");
-  const { initProgressListener, resetProgress } = useScanProgressStore();
+  const initProgressListener = useScanProgressStore((state) => state.initProgressListener);
+  const resetProgress = useScanProgressStore((state) => state.resetProgress);
 
   useEffect(() => {
     let unlisten: (() => void) | null = null;
@@ -324,6 +357,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({ onNavigate }) => {
     if (background) {
       setRefreshing(true);
     } else {
+      resetProgress("cleanup");
       setScanning(true);
       setScanCompleted(false);
       setLastClean(null);
@@ -517,6 +551,12 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({ onNavigate }) => {
 
   const drivePercentFree = volumeTotalBytes > 0 ? 100 - volumePercentUsed : 100;
   const driveLow = drivePercentFree < 15;
+  const selectedDriveRoot = currentVolume?.mount_point ?? "";
+  const selectedDriveLabel = selectedDriveRoot.replace(/[\\/]+$/, "").toUpperCase();
+  const isSystemDriveSelected =
+    !selectedDriveLabel ||
+    selectedDriveLabel === "C:" ||
+    quickCleanMeta.byDrive.some(([drv]) => drv === selectedDriveLabel);
 
   const tools: Array<{
     id: NavTab;
@@ -609,6 +649,82 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({ onNavigate }) => {
           </div>
 
           <div className="md:border-l md:border-[var(--border-divider)] md:pl-6 flex flex-col justify-center gap-3 min-w-0">
+            {!isSystemDriveSelected ? (
+              <>
+                <div className="text-sm text-[var(--text-secondary)]">
+                  {ru ? `Очистка диска ${selectedDriveLabel}` : `Clean drive ${selectedDriveLabel}`}
+                </div>
+                <div className="text-lg font-semibold text-[var(--text-primary)]">
+                  {ru
+                    ? `Выберите, что просканировать на ${selectedDriveLabel}`
+                    : `Choose what to scan on ${selectedDriveLabel}`}
+                </div>
+                <p className="text-xs text-[var(--text-secondary)] leading-relaxed">
+                  {ru
+                    ? `Системные кэши Windows и браузеров физически хранятся на диске C:. На рабочем диске ${selectedDriveLabel} место обычно занимают артефакты сборок (node_modules, target, .venv, Git worktree), тяжёлые папки, крупные файлы и дубликаты.`
+                    : `Windows and browser caches live on C:. On ${selectedDriveLabel}, space is typically used by build artifacts (node_modules, target, .venv, Git worktrees), heavy folders, large files, and duplicates.`}
+                </p>
+                <div className="flex flex-wrap gap-2 pt-1">
+                  <WinUIButton
+                    variant="primary"
+                    size="lg"
+                    onClick={() =>
+                      onNavigate("cleanup", {
+                        cleanupTab: "projects",
+                        drive: selectedDriveRoot,
+                        autoScan: true,
+                      })
+                    }
+                    icon={<Sparkle20Filled className="w-4 h-4" />}
+                  >
+                    {ru
+                      ? `Проекты и сборки на ${selectedDriveLabel}`
+                      : `Projects & Builds on ${selectedDriveLabel}`}
+                  </WinUIButton>
+                  <WinUIButton
+                    variant="standard"
+                    size="lg"
+                    onClick={() => onNavigate("storage", { drive: selectedDriveRoot })}
+                    icon={<Storage20Regular className="w-4 h-4" />}
+                  >
+                    {ru ? `Карта диска ${selectedDriveLabel}` : `Disk Map ${selectedDriveLabel}`}
+                  </WinUIButton>
+                  <WinUIButton
+                    variant="standard"
+                    size="lg"
+                    onClick={() => onNavigate("large_files", { drive: selectedDriveRoot })}
+                    icon={<DocumentFolder20Regular className="w-4 h-4" />}
+                  >
+                    {ru ? `Крупные файлы` : `Large Files`}
+                  </WinUIButton>
+                  <WinUIButton
+                    variant="standard"
+                    size="lg"
+                    onClick={() => onNavigate("duplicates", { drive: selectedDriveRoot })}
+                    icon={<DocumentCopy20Regular className="w-4 h-4" />}
+                  >
+                    {ru ? `Дубликаты` : `Duplicates`}
+                  </WinUIButton>
+                </div>
+                {scanCompleted && totalCleanableBytes > 0 && (
+                  <div className="text-xs text-[var(--text-muted)] pt-1 flex items-center gap-2 flex-wrap">
+                    <span>
+                      {ru
+                        ? `На системном диске C: готово к быстрой очистке ${formatBytes(totalCleanableBytes)}.`
+                        : `${formatBytes(totalCleanableBytes)} ready for quick cleanup on C:.`}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setSelectedVolumeIdx(0)}
+                      className="text-[var(--accent-text)] hover:underline cursor-pointer"
+                    >
+                      {ru ? "Перейти к C:" : "Switch to C:"}
+                    </button>
+                  </div>
+                )}
+              </>
+            ) : (
+              <>
             <div className="text-sm text-[var(--text-secondary)]">{t.dashboard.quickScanTitle}</div>
             <div className="flex items-baseline gap-2 flex-wrap">
               <span className="text-[40px] leading-none font-semibold font-ibm-mono">
@@ -639,6 +755,29 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({ onNavigate }) => {
                     ? fill(t.dashboard.categoriesInspected, { count: inspectedCount })
                     : t.dashboard.categoriesHint}
                 </div>
+                {scanCompleted && quickCleanMeta.byDrive.length > 0 && (
+                  <div className="flex items-center gap-1.5 flex-wrap pt-0.5">
+                    <span className="text-xs text-[var(--text-secondary)]">
+                      {ru ? "По дискам:" : "By drive:"}
+                    </span>
+                    {quickCleanMeta.byDrive.map(([drv, bytes]) => (
+                      <Badge key={drv} tone="accent" className="font-mono">
+                        {drv} {formatBytes(bytes)}
+                      </Badge>
+                    ))}
+                  </div>
+                )}
+                {scanCompleted && quickCleanMeta.topRules.length > 0 && (
+                  <div className="text-xs text-[var(--text-secondary)] truncate">
+                    {ru ? "Включает: " : "Includes: "}
+                    {quickCleanMeta.topRules
+                      .map((r) => `${localizeRuleName(r.rule_id, r.rule_name, locale)} (${formatBytes(r.total_bytes)})`)
+                      .join(" · ")}
+                    {quickCleanRules.length > quickCleanMeta.topRules.length
+                      ? ` ${ru ? "и ещё" : "and"} ${quickCleanRules.length - quickCleanMeta.topRules.length}`
+                      : ""}
+                  </div>
+                )}
                 {scanCompleted && quickClean.adminBytes > 0 && (
                   <Note>{fill(t.dashboard.moreNeedsAdmin, { size: formatBytes(quickClean.adminBytes) })}</Note>
                 )}
@@ -683,6 +822,16 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({ onNavigate }) => {
                 <WinUIButton
                   variant="standard"
                   size="lg"
+                  onClick={() => onNavigate("cleanup")}
+                  disabled={cleaning}
+                >
+                  {ru ? "Посмотреть и выбрать" : "Inspect & Choose"}
+                </WinUIButton>
+              )}
+              {scanCompleted && (
+                <WinUIButton
+                  variant="standard"
+                  size="lg"
                   onClick={() => handleStartScan()}
                   disabled={scanning || refreshing || cleaning}
                 >
@@ -690,6 +839,8 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({ onNavigate }) => {
                 </WinUIButton>
               )}
             </div>
+              </>
+            )}
           </div>
         </div>
 

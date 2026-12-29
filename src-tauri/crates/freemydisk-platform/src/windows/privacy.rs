@@ -1,3 +1,4 @@
+use super::remove_cache_file;
 use crate::traits::PlatformApplications;
 use crate::traits::{PlatformError, PlatformPrivacy, RawBrowserProfile};
 use crate::windows::applications::WindowsApplicationsHandler;
@@ -225,6 +226,7 @@ impl PlatformPrivacy for WindowsPrivacyHandler {
     }
 
     fn clean_clipboard(&self) -> Result<u64, PlatformError> {
+        // SAFETY: The clipboard is emptied and closed only after the calling thread successfully opens it.
         unsafe {
             use windows_sys::Win32::System::DataExchange::{
                 CloseClipboard, EmptyClipboard, OpenClipboard,
@@ -239,50 +241,20 @@ impl PlatformPrivacy for WindowsPrivacyHandler {
         }
     }
 
-    #[allow(clippy::permissions_set_readonly_false)]
     fn clean_system_activity_traces(&self) -> Result<u64, PlatformError> {
         let mut bytes_reclaimed = 0u64;
         let local_app_data = std::env::var("LOCALAPPDATA").unwrap_or_default();
 
         // 1. Clean Recent Documents & Jump Lists: %APPDATA%\Microsoft\Windows\Recent
         if let Ok(app_data) = std::env::var("APPDATA") {
-            let recent_dir = PathBuf::from(&app_data).join(r"Microsoft\Windows\Recent");
-            if recent_dir.exists() {
-                if let Ok(entries) = std::fs::read_dir(&recent_dir) {
-                    for entry in entries.flatten() {
-                        let path = entry.path();
-                        if path.is_file() {
-                            if let Ok(meta) = path.metadata() {
-                                bytes_reclaimed += meta.len();
-                                let mut perms = meta.permissions();
-                                if perms.readonly() {
-                                    perms.set_readonly(false);
-                                    let _ = std::fs::set_permissions(&path, perms);
-                                }
-                            }
-                            let _ = std::fs::remove_file(&path);
-                        } else if path.is_dir() {
-                            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                            if name == "AutomaticDestinations" || name == "CustomDestinations" {
-                                if let Ok(sub_entries) = std::fs::read_dir(&path) {
-                                    for sub in sub_entries.flatten() {
-                                        let sp = sub.path();
-                                        if sp.is_file() {
-                                            if let Ok(sm) = sp.metadata() {
-                                                bytes_reclaimed += sm.len();
-                                                let mut perms = sm.permissions();
-                                                if perms.readonly() {
-                                                    perms.set_readonly(false);
-                                                    let _ = std::fs::set_permissions(&sp, perms);
-                                                }
-                                            }
-                                            let _ = std::fs::remove_file(&sp);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
+            let recent = PathBuf::from(app_data).join(r"Microsoft\Windows\Recent");
+            if !crate::traits::is_link_or_reparse_point(&recent) {
+                for dir in [
+                    recent.join("AutomaticDestinations"),
+                    recent.join("CustomDestinations"),
+                    recent,
+                ] {
+                    bytes_reclaimed += clean_recent_files(&dir)?;
                 }
             }
         }
@@ -360,8 +332,8 @@ impl PlatformPrivacy for WindowsPrivacyHandler {
 
         // 6. Clear Media Players History (VLC, Notepad++)
         if let Ok(app_data) = std::env::var("APPDATA") {
-            clean_vlc_history(&app_data);
-            clean_notepad_plus_plus_history(&app_data);
+            clean_vlc_history(&app_data)?;
+            clean_notepad_plus_plus_history(&app_data)?;
         }
 
         // 7. Clear Windows Clipboard via Win32 API
@@ -376,13 +348,15 @@ impl PlatformPrivacy for WindowsPrivacyHandler {
                         let sub_p = entry.path();
                         if sub_p.is_dir() {
                             let act_db = sub_p.join("ActivitiesCache.db");
-                            if act_db.exists() {
-                                if let Ok(meta) = act_db.metadata() {
-                                    bytes_reclaimed += meta.len();
-                                }
-                                let _ = std::fs::remove_file(&act_db);
-                                let _ = std::fs::remove_file(act_db.with_extension("db-wal"));
-                                let _ = std::fs::remove_file(act_db.with_extension("db-shm"));
+                            if !crate::traits::is_link_or_reparse_point(&sub_p)
+                                && act_db.try_exists()?
+                                && !crate::traits::is_link_or_reparse_point(&act_db)
+                            {
+                                bytes_reclaimed += remove_cache_file(&act_db)?;
+                                bytes_reclaimed +=
+                                    remove_cache_file(&act_db.with_extension("db-wal"))?;
+                                bytes_reclaimed +=
+                                    remove_cache_file(&act_db.with_extension("db-shm"))?;
                             }
                         }
                     }
@@ -393,27 +367,28 @@ impl PlatformPrivacy for WindowsPrivacyHandler {
         // 9. Clean Windows Error Reporting (WER) Diagnostics & Crash Dumps
         if !local_app_data.is_empty() {
             let crash_dumps = PathBuf::from(&local_app_data).join("CrashDumps");
-            bytes_reclaimed += purge_directory_files_only(&crash_dumps);
+            bytes_reclaimed += purge_directory(&crash_dumps, PurgeDepth::FilesOnly)?;
 
             let wer_archive =
                 PathBuf::from(&local_app_data).join(r"Microsoft\Windows\WER\ReportArchive");
-            bytes_reclaimed += purge_directory_recursive(&wer_archive);
+            bytes_reclaimed += purge_directory(&wer_archive, PurgeDepth::Recursive)?;
 
             let wer_queue =
                 PathBuf::from(&local_app_data).join(r"Microsoft\Windows\WER\ReportQueue");
-            bytes_reclaimed += purge_directory_recursive(&wer_queue);
+            bytes_reclaimed += purge_directory(&wer_queue, PurgeDepth::Recursive)?;
 
             let d3d_cache = PathBuf::from(&local_app_data).join("D3DSCache");
-            bytes_reclaimed += purge_directory_recursive(&d3d_cache);
+            bytes_reclaimed += purge_directory(&d3d_cache, PurgeDepth::Recursive)?;
         }
 
         // 10. Clean VSCode workspace and recent file traces
         if let Ok(app_data) = std::env::var("APPDATA") {
             let ws_storage = PathBuf::from(&app_data).join(r"Code\User\workspaceStorage");
-            bytes_reclaimed += purge_directory_recursive(&ws_storage);
+            bytes_reclaimed += purge_directory(&ws_storage, PurgeDepth::Recursive)?;
         }
 
         // 11. Broadcast Shell Association & Setting Change to refresh Explorer
+        // SAFETY: SHCNE_ASSOCCHANGED requires no item pointers.
         unsafe {
             use windows_sys::Win32::UI::Shell::{SHChangeNotify, SHCNE_ASSOCCHANGED, SHCNF_IDLIST};
             SHChangeNotify(
@@ -428,43 +403,57 @@ impl PlatformPrivacy for WindowsPrivacyHandler {
     }
 }
 
-fn purge_directory_files_only(dir: &Path) -> u64 {
-    let mut reclaimed = 0u64;
-    if dir.exists() {
-        if let Ok(entries) = std::fs::read_dir(dir) {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if p.is_file() {
-                    if let Ok(meta) = p.metadata() {
-                        reclaimed += meta.len();
-                    }
-                    let _ = std::fs::remove_file(&p);
-                }
-            }
-        }
+#[allow(
+    clippy::permissions_set_readonly_false,
+    reason = "Windows clears the read-only attribute only on recent entries"
+)]
+fn clean_recent_files(dir: &Path) -> std::io::Result<u64> {
+    if !dir.try_exists()? || crate::traits::is_link_or_reparse_point(dir) {
+        return Ok(0);
     }
-    reclaimed
+    let mut total = 0;
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if !entry.file_type()?.is_file() || crate::traits::is_link_or_reparse_point(&path) {
+            continue;
+        }
+        let mut permissions = entry.metadata()?.permissions();
+        if permissions.readonly() {
+            permissions.set_readonly(false);
+            std::fs::set_permissions(&path, permissions)?;
+        }
+        total += remove_cache_file(&path)?;
+    }
+    Ok(total)
 }
 
-fn purge_directory_recursive(dir: &Path) -> u64 {
-    let mut reclaimed = 0u64;
-    if dir.exists() {
-        if let Ok(entries) = std::fs::read_dir(dir) {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if p.is_file() {
-                    if let Ok(meta) = p.metadata() {
-                        reclaimed += meta.len();
-                    }
-                    let _ = std::fs::remove_file(&p);
-                } else if p.is_dir() {
-                    reclaimed += purge_directory_recursive(&p);
-                    let _ = std::fs::remove_dir(&p);
-                }
-            }
+#[derive(Copy, Clone)]
+pub(super) enum PurgeDepth {
+    FilesOnly,
+    Recursive,
+}
+
+pub(super) fn purge_directory(dir: &Path, depth: PurgeDepth) -> std::io::Result<u64> {
+    if !dir.try_exists()? || crate::traits::is_link_or_reparse_point(dir) {
+        return Ok(0);
+    }
+    let mut reclaimed = 0;
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if crate::traits::is_link_or_reparse_point(&path) {
+            continue;
+        }
+        let kind = entry.file_type()?;
+        if kind.is_file() {
+            reclaimed += remove_cache_file(&path)?;
+        } else if kind.is_dir() && matches!(depth, PurgeDepth::Recursive) {
+            reclaimed += purge_directory(&path, depth)?;
+            std::fs::remove_dir(&path)?;
         }
     }
-    reclaimed
+    Ok(reclaimed)
 }
 
 fn find_gecko_profiles(
@@ -550,46 +539,60 @@ fn clear_registry_subkey_tree(parent: &RegKey, subkey_path: &str) {
     }
 }
 
-fn clean_vlc_history(app_data: &str) {
+fn clean_vlc_history(app_data: &str) -> std::io::Result<()> {
     let vlc_ini = PathBuf::from(app_data).join(r"vlc\vlc-qt-interface.ini");
-    if vlc_ini.exists() {
-        if let Ok(content) = std::fs::read_to_string(&vlc_ini) {
-            let mut new_lines = Vec::new();
-            let mut in_recents = false;
-            for line in content.lines() {
-                if line.trim().eq_ignore_ascii_case("[RecentsMRL]") {
-                    in_recents = true;
-                    continue;
-                }
-                if in_recents {
-                    if line.trim().starts_with('[') {
-                        in_recents = false;
-                        new_lines.push(line.to_string());
-                    }
-                } else {
+    if vlc_ini.try_exists()? && !crate::traits::is_link_or_reparse_point(&vlc_ini) {
+        let content = std::fs::read_to_string(&vlc_ini)?;
+        let mut new_lines = Vec::new();
+        let mut in_recents = false;
+        for line in content.lines() {
+            if line.trim().eq_ignore_ascii_case("[RecentsMRL]") {
+                in_recents = true;
+                continue;
+            }
+            if in_recents {
+                if line.trim().starts_with('[') {
+                    in_recents = false;
                     new_lines.push(line.to_string());
                 }
-            }
-            let _ = std::fs::write(&vlc_ini, new_lines.join("\r\n"));
-        }
-    }
-}
-
-fn clean_notepad_plus_plus_history(app_data: &str) {
-    let npp_xml = PathBuf::from(app_data).join(r"Notepad++\config.xml");
-    if npp_xml.exists() {
-        if let Ok(content) = std::fs::read_to_string(&npp_xml) {
-            let mut new_lines = Vec::new();
-            for line in content.lines() {
-                let trimmed = line.trim();
-                if trimmed.starts_with("<File filename=") && trimmed.contains("history") {
-                    continue;
-                }
+            } else {
                 new_lines.push(line.to_string());
             }
-            let _ = std::fs::write(&npp_xml, new_lines.join("\r\n"));
+        }
+        if new_lines.len() != content.lines().count() {
+            let updated = new_lines.join(if content.contains("\r\n") {
+                "\r\n"
+            } else {
+                "\n"
+            });
+            std::fs::write(&vlc_ini, updated)?;
         }
     }
+    Ok(())
+}
+
+fn clean_notepad_plus_plus_history(app_data: &str) -> std::io::Result<()> {
+    let npp_xml = PathBuf::from(app_data).join(r"Notepad++\config.xml");
+    if npp_xml.try_exists()? && !crate::traits::is_link_or_reparse_point(&npp_xml) {
+        let content = std::fs::read_to_string(&npp_xml)?;
+        let mut new_lines = Vec::new();
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("<File filename=") && trimmed.contains("history") {
+                continue;
+            }
+            new_lines.push(line.to_string());
+        }
+        if new_lines.len() != content.lines().count() {
+            let updated = new_lines.join(if content.contains("\r\n") {
+                "\r\n"
+            } else {
+                "\n"
+            });
+            std::fs::write(&npp_xml, updated)?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -608,5 +611,31 @@ mod tests {
             rot13(&rot13("C:\\Windows\\notepad.exe")),
             "C:\\Windows\\notepad.exe"
         );
+    }
+
+    #[test]
+    fn purge_counts_only_successful_files_and_propagates_locked_files() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("locked");
+        std::fs::write(&file, b"1234").unwrap();
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&file)
+            .unwrap();
+        assert!(purge_directory(temp.path(), PurgeDepth::FilesOnly).is_err());
+        drop(lock);
+        std::fs::create_dir(temp.path().join("sub")).unwrap();
+        std::fs::write(temp.path().join("sub/nested"), b"abc").unwrap();
+        assert_eq!(
+            purge_directory(temp.path(), PurgeDepth::FilesOnly).unwrap(),
+            4
+        );
+        assert_eq!(
+            purge_directory(temp.path(), PurgeDepth::Recursive).unwrap(),
+            3
+        );
+        assert_eq!(remove_cache_file(&file).unwrap(), 0);
     }
 }

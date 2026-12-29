@@ -1,0 +1,19 @@
+[project]
+id = "project_deno"
+name = "Deno"
+description = "Deno local dependency directory"
+
+[[detection]]
+marker_file = "deno.json"
+
+[[detection]]
+marker_file = "deno.jsonc"
+
+[[detection]]
+marker_file = "deno.lock"
+
+[[artifacts]]
+relative_path = "node_modules"
+category = "dependencies"
+risk = "caution"
+verified_rebuildable = true
